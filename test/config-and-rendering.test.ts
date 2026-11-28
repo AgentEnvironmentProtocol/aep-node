@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   AEP_ERROR_CODES,
+  AEP_PROTOCOL_VERSION,
   AepError,
   discoverConfigPath,
   interpolateSecrets,
@@ -31,7 +32,7 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
             id: "billing",
             uid: "uid-billing-api",
             kind: "api",
-            type: "rest",
+            type: "api/rest",
             revision: 1,
             properties: { version: "v2", rateLimit: { requestsPerSecond: 100, burst: 20 } },
             state: { status: "healthy" },
@@ -40,14 +41,14 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
                 id: "invoices",
                 uid: "uid-invoices",
                 kind: "endpoint",
-                type: "collection",
+                type: "api/collection",
                 hasChildren: true,
                 children: [
                   {
                     id: "inv-1",
                     uid: "uid-inv-1",
                     kind: "endpoint",
-                    type: "resource",
+                    type: "api/resource",
                     children: [
                       {
                         id: "events",
@@ -126,51 +127,51 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
     );
   });
 
-  it("supports data.render (renderMinimal, renderExpress, renderFull), client renderMinimal synthesis, password masking, and codec round-trip", async () => {
+  it("supports data.render (minimal, express, full fidelity), client renderMinimal synthesis, password masking, and codec round-trip", async () => {
     const server = new AepServer({
       body: [
         {
           id: "api",
           kind: "api",
-          type: "service",
+          type: "api/service",
         },
         {
           id: "login",
           kind: "interface",
-          type: "dialog",
+          type: "ui/dialog",
           properties: { title: "Sign In" },
           children: [
             {
               id: "form",
-              kind: "structure",
-              type: "form",
+              kind: "data",
+              type: "data/form",
               properties: { title: "Credentials" },
               children: [
                 {
                   id: "user",
                   kind: "editable",
-                  type: "textField",
+                  type: "input/text",
                   properties: { label: "Username", placeholder: "you@example.com" },
                   state: { value: "alice", focused: true },
                 },
                 {
                   id: "pass",
                   kind: "editable",
-                  type: "passwordField",
+                  type: "input/password",
                   properties: { label: "Password" },
                   state: { value: "super-secret-password" },
                 },
                 {
                   id: "avatar",
                   kind: "view",
-                  type: "image",
+                  type: "view/image",
                   properties: { altText: "User Avatar" },
                   state: { binaryRef: { refId: "avatar-1", mediaType: "image/png" } },
                 },
                 {
                   id: "submit",
                   kind: "control",
-                  type: "button",
+                  type: "control/button",
                   properties: { label: "Continue" },
                 },
               ],
@@ -181,32 +182,44 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
     });
 
     server.registerRenderer("/login", (req) => {
-      if (req.mode === "renderFull") {
+      if (req.fidelity === "full") {
         return {
           mediaType: "image/png",
           data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
           pathMap: { "#1": "/login/form/user" },
         };
       }
-      return synthesizeRenderMinimal(req.node, req.path, req.params);
+      return synthesizeRenderMinimal(req.node, req.path, req.settings);
     });
+
+    // Non-visual node fails with INVALID_PARAMS when universalViews (aep-render) is not negotiated
+    const [ctUiOnly, stUiOnly] = createMemoryTransportPair();
+    server.accept(stUiOnly);
+    const uiOnlyClient = await AepClient.connect(ctUiOnly, {
+      protocols: {
+        "aep-core": { version: AEP_PROTOCOL_VERSION, features: [] },
+        "aep-ui": {
+          version: AEP_PROTOCOL_VERSION,
+          features: ["renderMinimal", "renderExpress", "renderFull", "annotatePaths"],
+        },
+      },
+    });
+    await assert.rejects(
+      () => uiOnlyClient.render({ path: "/api", settings: { fidelity: "minimal" } }),
+      (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_PARAMS,
+    );
+    await uiOnlyClient.close();
 
     const [ct, st] = createMemoryTransportPair();
     server.accept(st);
     const client = await AepClient.connect(ct, { syncTree: true });
 
-    // Non-visual node fails with INVALID_PARAMS
-    await assert.rejects(
-      () => client.render({ path: "/api", mode: "renderMinimal" }),
-      (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_PARAMS,
-    );
-
-    // Server renderMinimal SVG + password masking + annotatePaths
+    // Server minimal SVG + password masking + annotatePaths
     const svgRes = await client.render({
       path: "/login",
-      mode: "renderMinimal",
-      params: { format: "image/svg+xml", annotatePaths: true },
+      settings: { fidelity: "minimal", format: "image/svg+xml", annotatePaths: true },
     });
+    assert.equal(svgRes.fidelity, "minimal");
     assert.equal(svgRes.mediaType, "image/svg+xml");
     assert.equal(typeof svgRes.data, "string");
     const svgText = svgRes.data as string;
@@ -227,8 +240,9 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
     assert.ok(asciiText.includes("••••"));
     assert.equal(asciiText.includes("super-secret-password"), false);
 
-    // Binary renderFull PNG + Codec round-trip
-    const pngRes = await client.render({ path: "/login", mode: "renderFull" });
+    // Binary full fidelity PNG + Codec round-trip
+    const pngRes = await client.render({ path: "/login", settings: { fidelity: "full" } });
+    assert.equal(pngRes.fidelity, "full");
     assert.equal(pngRes.mediaType, "image/png");
     assert.ok(pngRes.data instanceof Uint8Array);
     assert.deepEqual([...(pngRes.data as Uint8Array)], [0x89, 0x50, 0x4e, 0x47]);
@@ -236,7 +250,7 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
     const jsonCodec = new JsonTextCodec();
     const binCodec = new BinaryEnvelopeCodec();
     const pngEnvelope = {
-      protocolVersion: "1.0.0-beta.0",
+      protocolVersion: "0.2.0-beta.0",
       kind: "response" as const,
       id: "r1",
       ok: true as const,
@@ -267,12 +281,41 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
 
       const cfgPath = join(tmpDir, "aep.config.json");
       const rawCfg = {
-        schemaVersion: "1.0",
+        schemaVersion: "0.2",
         metadata: { name: "test-host", environment: "staging" },
         server: {
-          info: { name: "aep-host", version: "1.0.0" },
+          info: { name: "aep-host", version: "0.2.0" },
           listeners: [{ transport: "wss", address: "0.0.0.0:7443" }],
           security: { authModes: ["bearer", "mtls"] },
+          profile: "aep-interactive",
+          dynamicMounts: { enabled: true, allowPushMounts: true, maxMounts: 8 },
+        },
+        exports: {
+          enabled: true,
+          treeType: "tools/client",
+        },
+        authorizationHook: {
+          mode: "external",
+          failClosed: true,
+          endpoint: {
+            transport: "https",
+            uri: "https://authz.internal/decide",
+            timeoutMs: 2500,
+            auth: {
+              mode: "bearer",
+              token: "${ENV:AEP_AUTHZ_TOKEN}",
+            },
+          },
+        },
+        approvalHook: {
+          enabled: true,
+          target: "downstream-client",
+          timeoutMs: 30_000,
+        },
+        scripting: {
+          enabled: true,
+          engines: ["js", "wasm"],
+          limits: { timeoutMs: 500, maxMemoryBytes: 32 * 1024 * 1024 },
         },
         connections: {
           billing: {
@@ -297,12 +340,18 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
             stripMetaPrefixes: ["internal."],
           },
         ],
+        client: {
+          rendering: {
+            preferredFidelity: "minimal",
+            quality: 85,
+          },
+        },
       };
       writeFileSync(cfgPath, JSON.stringify(rawCfg), "utf8");
 
       // Discovery precedence: explicit > AEP_CONFIG > cwd
       const envCfgPath = join(tmpDir, "override.json");
-      writeFileSync(envCfgPath, JSON.stringify({ schemaVersion: "1.0" }), "utf8");
+      writeFileSync(envCfgPath, JSON.stringify({ schemaVersion: "0.2" }), "utf8");
       assert.equal(
         discoverConfigPath({ cwd: tmpDir, env: { AEP_CONFIG: envCfgPath } }),
         envCfgPath,
@@ -312,13 +361,16 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
       // Load with interpolation & redaction
       const loaded = loadAepConfig({
         cwd: tmpDir,
-        env: { AEP_TEST_TOKEN: "env-secret-123" },
+        env: { AEP_TEST_TOKEN: "env-secret-123", AEP_AUTHZ_TOKEN: "hook-secret-456" },
       });
       assert.equal(loaded.config.connections?.["billing"]?.auth?.token, "env-secret-123");
       assert.equal(loaded.config.connections?.["billing"]?.tls?.caFile, "file-secret-value");
+      assert.equal(loaded.config.authorizationHook?.endpoint?.auth?.token, "hook-secret-456");
+      assert.equal(loaded.config.client?.rendering?.preferredFidelity, "minimal");
 
       const redacted = redactConfig(loaded.config);
       assert.equal(redacted.connections?.["billing"]?.auth?.token, "[REDACTED]");
+      assert.equal(redacted.authorizationHook?.endpoint?.auth?.token, "[REDACTED]");
       assert.equal(loaded.config.connections?.["billing"]?.auth?.token, "env-secret-123");
 
       // Missing env var fails strictly
@@ -331,7 +383,7 @@ describe("Api/Endpoint Grammar, Multi-Tier Rendering, and Configuration Manifest
       assert.throws(
         () =>
           validateAepConfig({
-            schemaVersion: "1.0",
+            schemaVersion: "0.2",
             mounts: [{ id: "m1", anchorPath: "/m1", connection: "missing" }],
           }),
         (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_PARAMS,

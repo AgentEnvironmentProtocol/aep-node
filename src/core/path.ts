@@ -2,6 +2,7 @@ import { AEP_ERROR_CODES, AepError } from "./errors.js";
 import type { Path } from "./types.js";
 
 const SEGMENT_REGEX = /^[A-Za-z0-9._-]+$/;
+const MIME_TOKEN_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export function isValidSegment(segment: string): boolean {
   return (
@@ -19,6 +20,59 @@ export function isValidNamespacedIdent(ident: string): boolean {
   }
   const parts = ident.split(".");
   return parts.length > 0 && parts.every((part) => isValidSegment(part));
+}
+
+export function isValidMimeTypeTag(tag: string): boolean {
+  if (typeof tag !== "string" || tag.length === 0) {
+    return false;
+  }
+  const slashIdx = tag.indexOf("/");
+  if (slashIdx <= 0 || tag.indexOf("/", slashIdx + 1) !== -1) {
+    return false;
+  }
+  const main = tag.slice(0, slashIdx);
+  const rest = tag.slice(slashIdx + 1);
+  if (!MIME_TOKEN_REGEX.test(main) || rest.length === 0) {
+    return false;
+  }
+  const plusIdx = rest.indexOf("+");
+  if (plusIdx === -1) {
+    return MIME_TOKEN_REGEX.test(rest);
+  }
+  if (plusIdx === 0 || rest.indexOf("+", plusIdx + 1) !== -1) {
+    return false;
+  }
+  const subtype = rest.slice(0, plusIdx);
+  const suffix = rest.slice(plusIdx + 1);
+  return MIME_TOKEN_REGEX.test(subtype) && MIME_TOKEN_REGEX.test(suffix);
+}
+
+export function isValidTypePattern(pattern: string): boolean {
+  if (typeof pattern !== "string" || pattern.length === 0) {
+    return false;
+  }
+  if (pattern === "*") {
+    return true;
+  }
+  if (pattern.endsWith("/*")) {
+    const main = pattern.slice(0, -2);
+    return MIME_TOKEN_REGEX.test(main);
+  }
+  return isValidMimeTypeTag(pattern);
+}
+
+export function matchesTypePattern(typeTag: string | undefined, pattern: string): boolean {
+  if (!typeTag) {
+    return false;
+  }
+  if (pattern === "*") {
+    return true;
+  }
+  if (pattern.endsWith("/*")) {
+    const prefix = pattern.slice(0, -1);
+    return typeTag.startsWith(prefix);
+  }
+  return typeTag === pattern;
 }
 
 export function isValidPath(path: string): boolean {

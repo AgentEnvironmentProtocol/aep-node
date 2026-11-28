@@ -18,7 +18,7 @@ describe("Event Channels, Optimistic Concurrency, Leases, Node Moves, and Sessio
         {
           id: "billing",
           kind: "api",
-          type: "webhook",
+          type: "api/webhook",
           children: [
             {
               id: "events",
@@ -108,7 +108,7 @@ describe("Event Channels, Optimistic Concurrency, Leases, Node Moves, and Sessio
     const jsonCodec = new JsonTextCodec();
     const binCodec = new BinaryEnvelopeCodec();
     const eventNote = {
-      protocolVersion: "1.0.0-beta.0",
+      protocolVersion: "0.2.0-beta.0",
       kind: "notification" as const,
       method: "channel.chunk",
       seq: 3,
@@ -145,13 +145,13 @@ describe("Event Channels, Optimistic Concurrency, Leases, Node Moves, and Sessio
             {
               id: "svc",
               kind: "api",
-              type: "service",
+              type: "api/service",
               children: [
                 {
                   id: "worker",
                   uid: "uid-worker-1",
                   kind: "endpoint",
-                  type: "resource",
+                  type: "api/resource",
                   revision: 1,
                   state: { value: "idle" },
                   methods: [{ name: "update", sideEffects: "write" }],
@@ -174,7 +174,7 @@ describe("Event Channels, Optimistic Concurrency, Leases, Node Moves, and Sessio
         {
           id: "zone-b",
           kind: "ou",
-          children: [{ id: "svc", kind: "api", type: "service" }],
+          children: [{ id: "svc", kind: "api", type: "api/service" }],
         },
       ],
     });
@@ -269,12 +269,12 @@ describe("Event Channels, Optimistic Concurrency, Leases, Node Moves, and Sessio
         {
           id: "ui",
           kind: "interface",
-          type: "window",
+          type: "ui/window",
           children: [
             {
               id: "status",
               kind: "view",
-              type: "text",
+              type: "view/text",
               state: { value: "initial" },
             },
           ],

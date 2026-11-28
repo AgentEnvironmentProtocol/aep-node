@@ -31,12 +31,12 @@ const SAMPLE_BODY: BodyChild[] = [
       {
         id: "main",
         kind: "interface",
-        type: "window",
+        type: "ui/window",
         children: [
           {
             id: "status",
             kind: "view",
-            type: "text",
+            type: "view/text",
             state: { value: "ready" },
           },
         ],
@@ -47,27 +47,27 @@ const SAMPLE_BODY: BodyChild[] = [
 
 describe("Protocol Version Negotiation and Adaptation", () => {
   it("parses, compares, and enforces SemVer pre-release isolation", () => {
-    assert.equal(AEP_PROTOCOL_VERSION, "1.0.0-beta.0");
-    assert.equal(isValidProtocolVersion("1.0.0-beta.0"), true);
+    assert.equal(AEP_PROTOCOL_VERSION, "0.2.0-beta.0");
+    assert.equal(isValidProtocolVersion("0.2.0-beta.0"), true);
     assert.equal(isValidProtocolVersion("1.2.3+build.7"), true);
     assert.equal(isValidProtocolVersion("not-a-version"), false);
 
-    const parsed = parseProtocolVersion("1.0.0-beta.0");
+    const parsed = parseProtocolVersion("0.2.0-beta.0");
     assert.ok(parsed);
-    assert.equal(parsed.major, 1);
-    assert.equal(parsed.minor, 0);
+    assert.equal(parsed.major, 0);
+    assert.equal(parsed.minor, 2);
     assert.equal(parsed.patch, 0);
     assert.deepEqual(parsed.prerelease, ["beta", "0"]);
 
-    assert.ok(compareProtocolVersions("1.0.0-beta.0", "1.0.0-beta.1") < 0);
-    assert.ok(compareProtocolVersions("1.0.0-beta.1", "1.0.0") < 0);
+    assert.ok(compareProtocolVersions("0.2.0-beta.0", "0.2.0-beta.1") < 0);
+    assert.ok(compareProtocolVersions("0.2.0-beta.1", "0.2.0") < 0);
     assert.ok(compareProtocolVersions("1.2.0", "1.0.0") > 0);
 
     // Pre-release tags and 0.x versions are strictly isolated
-    assert.equal(areVersionsSemverCompatible("1.0.0-beta.0", "1.0.0-beta.0"), true);
-    assert.equal(areVersionsSemverCompatible("1.0.0-beta.0", "1.0.0-beta.1"), false);
-    assert.equal(areVersionsSemverCompatible("1.0.0-beta.0", "1.0.0-draft"), false);
-    assert.equal(areVersionsSemverCompatible("1.0.0-beta.0", "1.0.0"), false);
+    assert.equal(areVersionsSemverCompatible("0.2.0-beta.0", "0.2.0-beta.0"), true);
+    assert.equal(areVersionsSemverCompatible("0.2.0-beta.0", "0.2.0-beta.1"), false);
+    assert.equal(areVersionsSemverCompatible("0.2.0-beta.0", "0.2.0-draft"), false);
+    assert.equal(areVersionsSemverCompatible("0.2.0-beta.0", "0.2.0"), false);
     assert.equal(areVersionsSemverCompatible("0.1.0", "0.2.0"), false);
 
     // Stable MAJOR >= 1 versions share minor compatibility
@@ -95,7 +95,7 @@ describe("Protocol Version Negotiation and Adaptation", () => {
     const [c2, s2] = createMemoryTransportPair();
     server.accept(s2);
     const client2 = new AepClient(c2, {
-      supportedVersions: ["1.0.0-beta.1"],
+      supportedVersions: ["0.2.0-beta.1"],
       adaptOnUnsupportedVersion: false,
     });
     await assert.rejects(
@@ -271,7 +271,7 @@ describe("Protocol Version Negotiation and Adaptation", () => {
     await server.close();
 
     // Verify negotiateProtocolVersion directly
-    const direct = negotiateProtocolVersion(["1.0.0-beta.0"], {
+    const direct = negotiateProtocolVersion(["0.2.0-beta.0"], {
       supportedVersions: [AEP_PROTOCOL_VERSION],
     });
     assert.equal(direct?.selectedVersion, AEP_PROTOCOL_VERSION);

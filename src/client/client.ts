@@ -1,17 +1,43 @@
 import { AEP_ERROR_CODES, AepError } from "../core/errors.js";
 import { splitParentPath } from "../core/path.js";
-import { buildCapabilities } from "../core/profiles.js";
+import {
+  buildCapabilities,
+  buildProtocols,
+  hasProtocol,
+  hasProtocolFeature,
+} from "../core/profiles.js";
 import { synthesizeRenderMinimal } from "../core/render-minimal.js";
-import { cloneNode, findNodeInChildren } from "../core/tree-utils.js";
+import { cloneNode, findNodeInChildren, paginateMatches, querySubtree } from "../core/tree-utils.js";
 import {
   AEP_PROTOCOL_VERSION,
   HEAD_KEYS,
+  type AccessCheckParams,
+  type AccessCheckResult,
+  type AccessGetPolicyParams,
+  type AccessGetPolicyResult,
+  type AccessInvalidatedParams,
+  type AccessListApprovalsParams,
+  type AccessListApprovalsResult,
+  type AccessPatchRulesParams,
+  type AccessPatchRulesResult,
+  type AccessResolveBatchParams,
+  type AccessResolveBatchResult,
+  type AccessResolveParams,
+  type AccessResolveResult,
+  type AccessSetPolicyParams,
+  type AccessSetPolicyResult,
   type AepNode,
+  type AepValue,
+  type ApprovalRequestParams,
+  type ApprovalResolveParams,
+  type ApprovalResolveResult,
   type BodyChild,
   type CapabilitiesObject,
   type ChannelClosedParams,
   type ChannelCloseResult,
   type ChannelChunkParams,
+  type ChannelConfigureParams,
+  type ChannelConfigureResult,
   type ChannelOpenParams,
   type ChannelOpenResult,
   type ChannelSampleParams,
@@ -22,13 +48,23 @@ import {
   type ChannelSendResult,
   type ClientInfo,
   type ControlEnvelope,
-  type DataRenderOptions,
   type DataRenderParams,
   type DataRenderResult,
+  type DownstreamExportConfig,
   type GetBinaryOptions,
+  type GetBinaryParams,
   type GetBinaryResult,
   type HeadUpdatedParams,
+  type IdentityDelegateParams,
+  type IdentityDelegateResult,
+  type IdentityRevokedParams,
+  type IdentityRevokeParams,
+  type IdentityRevokeResult,
+  type IdentityWhoamiResult,
   type MetaMap,
+  type MountAttachedParams,
+  type MountDetachedParams,
+  type MountStatusChangedParams,
   type NodeAddedParams,
   type NodeEventParams,
   type NodeGetParams,
@@ -42,6 +78,26 @@ import {
   type NodeUpdatedParams,
   type NotificationEnvelope,
   type Path,
+  type PeerConnectParams,
+  type PeerConnectResult,
+  type PriorNode,
+  type ProtocolId,
+  type ProtocolMap,
+  type PutBinaryParams,
+  type PutBinaryResult,
+  type RenderHitTestParams,
+  type RenderHitTestResult,
+  type RenderSettings,
+  type RequestEnvelope,
+  type RouteTarget,
+  type ScriptDefineMethodParams,
+  type ScriptDefineMethodResult,
+  type ScriptExecParams,
+  type ScriptExecResult,
+  type ScriptListMethodsParams,
+  type ScriptListMethodsResult,
+  type ScriptRemoveMethodParams,
+  type ScriptRemoveMethodResult,
   type SecurityDescriptor,
   type ServerInfo,
   type SessionAcquireLeaseParams,
@@ -61,10 +117,20 @@ import {
   type SessionResumeParams,
   type SessionResumeResult,
   type SessionRole,
+  type SuiteProfileName,
   type TreeGetParams,
   type TreeGetResult,
+  type TreeListMountsParams,
+  type TreeListMountsResult,
+  type TreeMountParams,
+  type TreeMountResult,
   type TreeQueryParams,
   type TreeQueryResult,
+  type TreeSiblingsParams,
+  type TreeSiblingsResult,
+  type TreeType,
+  type TreeUnmountParams,
+  type TreeUnmountResult,
 } from "../core/types.js";
 import {
   areVersionsSemverCompatible,
@@ -72,8 +138,19 @@ import {
   negotiateProtocolVersion,
   type ProtocolVersionAdapter,
 } from "../core/version.js";
+import { DataPlaneManager, type ServerChannelHandler, type ServerSessionContext } from "../server/data-plane.js";
+import { ScriptRuntimeManager, type ScriptHostAbi, type ScriptRuntimeOptions } from "../server/scripting.js";
+import { TreeStore } from "../server/tree-store.js";
 import type { Transport } from "../transport/types.js";
 import { ClientChannelSubscription } from "./subscription.js";
+
+export interface DownstreamExportOptions extends DownstreamExportConfig {
+  body?: BodyChild[];
+  head?: MetaMap;
+  onInvoke?: (path: Path, method: string, params: unknown) => Promise<unknown> | unknown;
+  channelHandlers?: Record<string, ServerChannelHandler>;
+  allowedUpstreamPrincipals?: string[];
+}
 
 export interface AepClientOptions {
   clientInfo?: ClientInfo;
@@ -81,7 +158,17 @@ export interface AepClientOptions {
   versionAdapters?: ProtocolVersionAdapter[];
   allowCompatibleMinorVersions?: boolean;
   adaptOnUnsupportedVersion?: boolean;
-  capabilities?: "aep-core-static" | "aep-core-streaming" | Partial<CapabilitiesObject>;
+  profile?: SuiteProfileName;
+  protocols?: ProtocolMap;
+  capabilities?: SuiteProfileName | Partial<CapabilitiesObject>;
+  priorNodes?: PriorNode[];
+  downstreamExport?: DownstreamExportOptions;
+  scripting?: ScriptRuntimeOptions;
+  onApprovalRequest?: (
+    request: ApprovalRequestParams,
+  ) =>
+    | Promise<{ decision: "approved" | "denied"; comment?: string; receipt?: string }>
+    | { decision: "approved" | "denied"; comment?: string; receipt?: string };
   security?: SecurityDescriptor;
   session?: {
     role?: SessionRole;
@@ -100,7 +187,7 @@ interface PendingRequest {
 
 const DEFAULT_CLIENT_INFO: ClientInfo = {
   name: "aep-node-client",
-  version: "1.0.0-beta.0",
+  version: "0.2.0-beta.0",
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -114,6 +201,9 @@ export class AepClient {
   private readonly versionAdapters: ProtocolVersionAdapter[];
   private readonly allowCompatibleMinorVersions: boolean;
   private readonly adaptOnUnsupportedVersion: boolean;
+  private readonly scriptRuntime: ScriptRuntimeManager;
+  private readonly exportTreeStore?: TreeStore;
+  private readonly exportDataPlane?: DataPlaneManager;
   private readonly pendingRequests = new Map<string, PendingRequest>();
   private readonly subscriptions = new Map<string, ClientChannelSubscription>();
   private readonly unsubscribers: Array<() => void> = [];
@@ -126,6 +216,7 @@ export class AepClient {
   private activeAdapter?: ProtocolVersionAdapter;
   private currentServerInfo?: ServerInfo;
   private currentHead: MetaMap = {};
+  private currentProtocols: ProtocolMap = {};
   private currentCapabilities?: CapabilitiesObject;
   private currentSession?: SessionDescriptor;
   private currentSecurity?: SecurityDescriptor;
@@ -144,6 +235,14 @@ export class AepClient {
     (event: SessionElevationUpdatedParams) => void
   >();
   private readonly leaseUpdatedHandlers = new Set<(event: SessionLeaseUpdatedParams) => void>();
+  private readonly mountAttachedHandlers = new Set<(event: MountAttachedParams) => void>();
+  private readonly mountDetachedHandlers = new Set<(event: MountDetachedParams) => void>();
+  private readonly mountStatusChangedHandlers = new Set<
+    (event: MountStatusChangedParams) => void
+  >();
+  private readonly approvalRequestHandlers = new Set<(event: ApprovalRequestParams) => void>();
+  private readonly identityRevokedHandlers = new Set<(event: IdentityRevokedParams) => void>();
+  private readonly accessInvalidatedHandlers = new Set<(event: AccessInvalidatedParams) => void>();
   private readonly channelChunkHandlers = new Set<(event: ChannelChunkParams) => void>();
   private readonly channelClosedHandlers = new Set<(event: ChannelClosedParams) => void>();
   private readonly notificationHandlers = new Set<(envelope: NotificationEnvelope) => void>();
@@ -163,6 +262,29 @@ export class AepClient {
       this.versionAdapters,
     );
     this.currentProtocolVersion = this.configuredSupportedVersions[0] ?? AEP_PROTOCOL_VERSION;
+    this.scriptRuntime = new ScriptRuntimeManager({
+      enabled: options.scripting?.enabled ?? true,
+      allowServerExecution: false,
+      allowClientExecution: options.scripting?.allowClientExecution ?? false,
+      engines: options.scripting?.engines ?? ["wasm", "js"],
+      limits: options.scripting?.limits,
+    });
+
+    if (options.downstreamExport?.enabled) {
+      const exportHead: MetaMap = {
+        ...(options.downstreamExport.head ?? {}),
+        ...(options.downstreamExport.treeType
+          ? { [HEAD_KEYS.TREE_TYPE]: options.downstreamExport.treeType }
+          : {}),
+      };
+      this.exportTreeStore = new TreeStore(exportHead, options.downstreamExport.body ?? []);
+      this.exportDataPlane = new DataPlaneManager(this.exportTreeStore);
+      if (options.downstreamExport.channelHandlers) {
+        for (const [k, h] of Object.entries(options.downstreamExport.channelHandlers)) {
+          this.exportDataPlane.registerChannel(k, h);
+        }
+      }
+    }
 
     this.attachTransportListeners(transport);
   }
@@ -227,6 +349,18 @@ export class AepClient {
     return structuredClone(this.currentHead);
   }
 
+  get protocols(): ProtocolMap {
+    return structuredClone(this.currentProtocols);
+  }
+
+  hasProtocol(id: ProtocolId): boolean {
+    return hasProtocol(this.currentProtocols, id);
+  }
+
+  hasProtocolFeature(id: ProtocolId, feature: string): boolean {
+    return hasProtocolFeature(this.currentProtocols, id, feature);
+  }
+
   get capabilities(): CapabilitiesObject | undefined {
     return this.currentCapabilities ? structuredClone(this.currentCapabilities) : undefined;
   }
@@ -258,11 +392,19 @@ export class AepClient {
 
   private applyAuthenticatedSessionState(
     head: MetaMap | undefined,
+    protocols: ProtocolMap | undefined,
     session: SessionDescriptor | undefined,
     security: SecurityDescriptor,
   ): void {
+    if (protocols) {
+      this.currentProtocols = structuredClone(protocols);
+    }
     if (head) {
       this.currentHead = structuredClone(head);
+      const headProtos = head[HEAD_KEYS.PROTOCOLS];
+      if (!protocols && headProtos && typeof headProtos === "object" && !Array.isArray(headProtos)) {
+        this.currentProtocols = structuredClone(headProtos as unknown as ProtocolMap);
+      }
       const headCaps = head[HEAD_KEYS.CAPABILITIES];
       if (headCaps && typeof headCaps === "object" && !Array.isArray(headCaps)) {
         this.currentCapabilities = headCaps as unknown as CapabilitiesObject;
@@ -279,11 +421,17 @@ export class AepClient {
   }
 
   async initialize(overrides?: Partial<SessionInitializeParams>): Promise<SessionInitializeResult> {
+    const profileName: SuiteProfileName | undefined =
+      this.options.profile ??
+      (typeof this.options.capabilities === "string" ? this.options.capabilities : undefined);
+
+    const requestedProtocols =
+      overrides?.protocols ??
+      buildProtocols(this.options.protocols ?? profileName ?? "aep-full", this.options.protocols);
+
     const requestedCaps =
       overrides?.capabilities ??
-      (typeof this.options.capabilities === "string" || this.options.capabilities
-        ? buildCapabilities(this.options.capabilities)
-        : buildCapabilities("aep-core-streaming"));
+      buildCapabilities(this.options.capabilities ?? profileName ?? "aep-full");
 
     const hasOverrideVersions =
       Array.isArray(overrides?.supportedVersions) && overrides.supportedVersions.length > 0;
@@ -296,10 +444,28 @@ export class AepClient {
     this.activeAdapter = undefined;
     this.versionNegotiated = false;
 
+    const priorNodes = overrides?.priorNodes ?? this.options.priorNodes;
+    const downstreamExport: DownstreamExportConfig | undefined =
+      overrides?.downstreamExport ??
+      (this.options.downstreamExport
+        ? {
+            enabled: this.options.downstreamExport.enabled,
+            ...(this.options.downstreamExport.treeType !== undefined
+              ? { treeType: this.options.downstreamExport.treeType }
+              : {}),
+            ...(this.options.downstreamExport.protocols !== undefined
+              ? { protocols: this.options.downstreamExport.protocols }
+              : {}),
+          }
+        : undefined);
+
     const params: SessionInitializeParams = {
       clientInfo: overrides?.clientInfo ?? this.options.clientInfo ?? { ...DEFAULT_CLIENT_INFO },
       supportedVersions: offeredVersions,
+      protocols: requestedProtocols,
       capabilities: requestedCaps,
+      ...(priorNodes && priorNodes.length > 0 ? { priorNodes } : {}),
+      ...(downstreamExport !== undefined ? { downstreamExport } : {}),
       ...(overrides?.security !== undefined
         ? { security: overrides.security }
         : this.options.security !== undefined
@@ -368,13 +534,21 @@ export class AepClient {
     this.versionNegotiated = true;
     this.currentServerInfo = result.serverInfo;
     this.currentSecurity = result.security;
+    if (result.protocols) {
+      this.currentProtocols = structuredClone(result.protocols);
+    }
 
     if (result.authRequired) {
       this.initialized = false;
       return result;
     }
 
-    this.applyAuthenticatedSessionState(result.head, result.session, result.security);
+    this.applyAuthenticatedSessionState(
+      result.head,
+      result.protocols,
+      result.session,
+      result.security,
+    );
 
     if (this.syncTree) {
       await this.getTree({ path: "/", includeHead: true });
@@ -391,6 +565,7 @@ export class AepClient {
     const wasInitialized = this.initialized;
     this.applyAuthenticatedSessionState(
       result.head,
+      undefined,
       result.session ?? this.currentSession,
       result.security,
     );
@@ -470,6 +645,10 @@ export class AepClient {
     )) as SessionDropElevationResult;
   }
 
+  async resolveApproval(params: ApprovalResolveParams): Promise<ApprovalResolveResult> {
+    return (await this.sendRequest("approval.resolve", params)) as ApprovalResolveResult;
+  }
+
   async close(reason?: string): Promise<void> {
     if (this.closed) {
       return;
@@ -486,9 +665,9 @@ export class AepClient {
     }
   }
 
-  async getTree(params: TreeGetParams = {}): Promise<TreeGetResult> {
-    const res = (await this.sendRequest("tree.get", params)) as TreeGetResult;
-    if (this.syncTree) {
+  async getTree(params: TreeGetParams = {}, route?: RouteTarget): Promise<TreeGetResult> {
+    const res = (await this.sendRequest("tree.get", params, undefined, route)) as TreeGetResult;
+    if (this.syncTree && !route) {
       if (res.head) {
         this.currentHead = structuredClone(res.head);
       }
@@ -499,13 +678,33 @@ export class AepClient {
     return res;
   }
 
-  async queryTree(params: TreeQueryParams = {}): Promise<TreeQueryResult> {
-    return (await this.sendRequest("tree.query", params)) as TreeQueryResult;
+  async queryTree(params: TreeQueryParams = {}, route?: RouteTarget): Promise<TreeQueryResult> {
+    return (await this.sendRequest("tree.query", params, undefined, route)) as TreeQueryResult;
+  }
+
+  async mount(params: TreeMountParams): Promise<TreeMountResult> {
+    return (await this.sendRequest("tree.mount", params)) as TreeMountResult;
+  }
+
+  async unmount(params: TreeUnmountParams): Promise<TreeUnmountResult> {
+    return (await this.sendRequest("tree.unmount", params)) as TreeUnmountResult;
+  }
+
+  async listMounts(params: TreeListMountsParams = {}): Promise<TreeListMountsResult> {
+    return (await this.sendRequest("tree.listMounts", params)) as TreeListMountsResult;
+  }
+
+  async listSiblings(params: TreeSiblingsParams = {}): Promise<TreeSiblingsResult> {
+    return (await this.sendRequest("tree.siblings", params)) as TreeSiblingsResult;
+  }
+
+  async peerConnect(params: PeerConnectParams): Promise<PeerConnectResult> {
+    return (await this.sendRequest("peer.connect", params)) as PeerConnectResult;
   }
 
   async getNode(
     pathOrParams: Path | NodeGetParams,
-    options?: { maxDepth?: number; uid?: string; followMoves?: boolean; grantId?: string },
+    options?: { maxDepth?: number; uid?: string; followMoves?: boolean; grantId?: string; route?: RouteTarget },
   ): Promise<NodeGetResult> {
     const params: NodeGetParams =
       typeof pathOrParams === "string"
@@ -517,7 +716,7 @@ export class AepClient {
             ...(options?.grantId !== undefined ? { grantId: options.grantId } : {}),
           }
         : pathOrParams;
-    return (await this.sendRequest("node.get", params)) as NodeGetResult;
+    return (await this.sendRequest("node.get", params, undefined, options?.route)) as NodeGetResult;
   }
 
   async loadChildren(
@@ -575,6 +774,7 @@ export class AepClient {
       expectedRevision?: number;
       leaseId?: string;
       grantId?: string;
+      route?: RouteTarget;
     },
   ): Promise<NodeInvokeResult<T>> {
     const reqParams: NodeInvokeParams =
@@ -593,19 +793,37 @@ export class AepClient {
           }
         : pathOrParams;
 
-    return (await this.sendRequest("node.invoke", reqParams)) as NodeInvokeResult<T>;
+    return (await this.sendRequest(
+      "node.invoke",
+      reqParams,
+      undefined,
+      options?.route,
+    )) as NodeInvokeResult<T>;
   }
 
   async getBinary(
-    refId: string,
+    refIdOrParams: string | GetBinaryParams,
     params?: GetBinaryOptions,
-    options?: { grantId?: string },
+    options?: { grantId?: string; route?: RouteTarget },
   ): Promise<GetBinaryResult> {
-    return (await this.sendRequest("data.getBinary", {
-      refId,
-      ...(options?.grantId !== undefined ? { grantId: options.grantId } : {}),
-      ...(params !== undefined ? { params } : {}),
-    })) as GetBinaryResult;
+    const reqParams: GetBinaryParams =
+      typeof refIdOrParams === "string"
+        ? {
+            refId: refIdOrParams,
+            ...(options?.grantId !== undefined ? { grantId: options.grantId } : {}),
+            ...(params !== undefined ? { params } : {}),
+          }
+        : refIdOrParams;
+    return (await this.sendRequest(
+      "data.getBinary",
+      reqParams,
+      undefined,
+      options?.route,
+    )) as GetBinaryResult;
+  }
+
+  async putBinary(params: PutBinaryParams, route?: RouteTarget): Promise<PutBinaryResult> {
+    return (await this.sendRequest("data.putBinary", params, undefined, route)) as PutBinaryResult;
   }
 
   async render(params: DataRenderParams): Promise<DataRenderResult> {
@@ -614,7 +832,8 @@ export class AepClient {
 
   async renderMinimal(
     pathOrNode: Path | AepNode,
-    options?: DataRenderOptions,
+    settings?: RenderSettings,
+    options?: { universalViews?: boolean },
   ): Promise<DataRenderResult> {
     if (typeof pathOrNode === "string") {
       if (pathOrNode === "/") {
@@ -622,24 +841,41 @@ export class AepClient {
       }
       const cached = this.syncedBody ? findNodeInChildren(this.syncedBody, pathOrNode) : undefined;
       const node = cached ?? (await this.getNode(pathOrNode)).node;
-      return synthesizeRenderMinimal(node, pathOrNode, options);
+      return synthesizeRenderMinimal(node, pathOrNode, settings, options);
     }
-    return synthesizeRenderMinimal(pathOrNode, `/${pathOrNode.id}`, options);
+    return synthesizeRenderMinimal(pathOrNode, `/${pathOrNode.id}`, settings, options);
   }
 
-  async openChannel(params: ChannelOpenParams): Promise<ClientChannelSubscription> {
+  async hitTest(params: RenderHitTestParams): Promise<RenderHitTestResult> {
+    return (await this.sendRequest("render.hitTest", params)) as RenderHitTestResult;
+  }
+
+  async openChannel(
+    params: ChannelOpenParams,
+    route?: RouteTarget,
+  ): Promise<ClientChannelSubscription> {
     let createdSub: ClientChannelSubscription | undefined;
-    await this.sendRequest("channel.open", params, (rawRes) => {
-      const res = rawRes as ChannelOpenResult;
-      const sub = new ClientChannelSubscription(res, {
-        send: (sendParams) => this.sendChannel(sendParams),
-        seek: (seekParams) => this.seekChannel(seekParams),
-        close: (subscriptionId) => this.closeChannel(subscriptionId),
-      });
-      this.subscriptions.set(res.subscriptionId, sub);
-      createdSub = sub;
-    });
+    await this.sendRequest(
+      "channel.open",
+      params,
+      (rawRes) => {
+        const res = rawRes as ChannelOpenResult;
+        const sub = new ClientChannelSubscription(res, {
+          send: (sendParams) => this.sendChannel(sendParams),
+          seek: (seekParams) => this.seekChannel(seekParams),
+          configure: (cfgParams) => this.configureChannel(cfgParams),
+          close: (subscriptionId) => this.closeChannel(subscriptionId),
+        });
+        this.subscriptions.set(res.subscriptionId, sub);
+        createdSub = sub;
+      },
+      route,
+    );
     return createdSub!;
+  }
+
+  async configureChannel(params: ChannelConfigureParams): Promise<ChannelConfigureResult> {
+    return (await this.sendRequest("channel.configure", params)) as ChannelConfigureResult;
   }
 
   async sendChannel(params: ChannelSendParams): Promise<ChannelSendResult> {
@@ -668,6 +904,101 @@ export class AepClient {
       });
     }
     return res;
+  }
+
+  async execScript(params: ScriptExecParams): Promise<ScriptExecResult> {
+    return (await this.sendRequest("script.exec", params)) as ScriptExecResult;
+  }
+
+  async execLocalScript(params: ScriptExecParams): Promise<ScriptExecResult> {
+    if (!this.hasProtocol("aep-script") && this.initialized) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'Local scripting requires "aep-script"');
+    }
+    return await this.scriptRuntime.exec(params, this.buildLocalScriptHostAbi(), { isClient: true });
+  }
+
+  async defineScriptMethod(params: ScriptDefineMethodParams): Promise<ScriptDefineMethodResult> {
+    return (await this.sendRequest("script.defineMethod", params)) as ScriptDefineMethodResult;
+  }
+
+  async removeScriptMethod(params: ScriptRemoveMethodParams): Promise<ScriptRemoveMethodResult> {
+    return (await this.sendRequest("script.removeMethod", params)) as ScriptRemoveMethodResult;
+  }
+
+  async listScriptMethods(params: ScriptListMethodsParams = {}): Promise<ScriptListMethodsResult> {
+    return (await this.sendRequest("script.listMethods", params)) as ScriptListMethodsResult;
+  }
+
+  async whoami(): Promise<IdentityWhoamiResult> {
+    return (await this.sendRequest("identity.whoami", {})) as IdentityWhoamiResult;
+  }
+
+  async delegateIdentity(params: IdentityDelegateParams): Promise<IdentityDelegateResult> {
+    return (await this.sendRequest("identity.delegate", params)) as IdentityDelegateResult;
+  }
+
+  async revokeIdentity(params: IdentityRevokeParams): Promise<IdentityRevokeResult> {
+    return (await this.sendRequest("identity.revoke", params)) as IdentityRevokeResult;
+  }
+
+  async checkAccess(params: AccessCheckParams): Promise<AccessCheckResult> {
+    return (await this.sendRequest("access.check", params)) as AccessCheckResult;
+  }
+
+  async resolveAccess(params: AccessResolveParams): Promise<AccessResolveResult> {
+    return (await this.sendRequest("access.resolve", params)) as AccessResolveResult;
+  }
+
+  async resolveAccessBatch(params: AccessResolveBatchParams): Promise<AccessResolveBatchResult> {
+    return (await this.sendRequest("access.resolveBatch", params)) as AccessResolveBatchResult;
+  }
+
+  async getAccessPolicy(params: AccessGetPolicyParams = {}): Promise<AccessGetPolicyResult> {
+    return (await this.sendRequest("access.getPolicy", params)) as AccessGetPolicyResult;
+  }
+
+  async setAccessPolicy(params: AccessSetPolicyParams): Promise<AccessSetPolicyResult> {
+    return (await this.sendRequest("access.setPolicy", params)) as AccessSetPolicyResult;
+  }
+
+  async patchAccessRules(params: AccessPatchRulesParams): Promise<AccessPatchRulesResult> {
+    return (await this.sendRequest("access.patchRules", params)) as AccessPatchRulesResult;
+  }
+
+  async listApprovals(params: AccessListApprovalsParams = {}): Promise<AccessListApprovalsResult> {
+    return (await this.sendRequest("access.listApprovals", params)) as AccessListApprovalsResult;
+  }
+
+  private buildLocalScriptHostAbi(): ScriptHostAbi {
+    return {
+      get: async (path) => await this.getNode(path),
+      query: async (q) => await this.queryTree(q),
+      invoke: async (path, method, params) => await this.invoke(path, method, params),
+      getBinary: async (refOrPath, opts) =>
+        refOrPath.startsWith("/")
+          ? await this.getBinary({ path: refOrPath, params: opts as GetBinaryOptions })
+          : await this.getBinary(refOrPath, opts as GetBinaryOptions),
+      putBinary: async (path, bytes, opts) =>
+        await this.putBinary({
+          path,
+          data: bytes,
+          mediaType: typeof opts?.["mediaType"] === "string" ? opts["mediaType"] : "application/octet-stream",
+          overwrite: opts?.["overwrite"] as boolean | undefined,
+        }),
+      render: async (path, settings) => await this.render({ path, settings }),
+      channelOpen: async (path) => await this.openChannel({ path }),
+      channelSample: async (path, offset, unit) =>
+        await this.sampleChannel({ path, offset, unit: unit as ChannelSampleParams["unit"] }),
+      channelSend: async (subscriptionId, payload) => {
+        if (payload instanceof Uint8Array) {
+          return await this.sendChannel({ subscriptionId, data: payload });
+        }
+        return await this.sendChannel({
+          subscriptionId,
+          event: payload as unknown as NonNullable<ChannelSendParams["event"]>,
+        });
+      },
+    };
   }
 
   onHeadUpdated(handler: (event: HeadUpdatedParams) => void): () => void {
@@ -733,6 +1064,48 @@ export class AepClient {
     };
   }
 
+  onMountAttached(handler: (event: MountAttachedParams) => void): () => void {
+    this.mountAttachedHandlers.add(handler);
+    return () => {
+      this.mountAttachedHandlers.delete(handler);
+    };
+  }
+
+  onMountDetached(handler: (event: MountDetachedParams) => void): () => void {
+    this.mountDetachedHandlers.add(handler);
+    return () => {
+      this.mountDetachedHandlers.delete(handler);
+    };
+  }
+
+  onMountStatusChanged(handler: (event: MountStatusChangedParams) => void): () => void {
+    this.mountStatusChangedHandlers.add(handler);
+    return () => {
+      this.mountStatusChangedHandlers.delete(handler);
+    };
+  }
+
+  onApprovalRequest(handler: (event: ApprovalRequestParams) => void): () => void {
+    this.approvalRequestHandlers.add(handler);
+    return () => {
+      this.approvalRequestHandlers.delete(handler);
+    };
+  }
+
+  onIdentityRevoked(handler: (event: IdentityRevokedParams) => void): () => void {
+    this.identityRevokedHandlers.add(handler);
+    return () => {
+      this.identityRevokedHandlers.delete(handler);
+    };
+  }
+
+  onAccessInvalidated(handler: (event: AccessInvalidatedParams) => void): () => void {
+    this.accessInvalidatedHandlers.add(handler);
+    return () => {
+      this.accessInvalidatedHandlers.delete(handler);
+    };
+  }
+
   onChannelChunk(handler: (event: ChannelChunkParams) => void): () => void {
     this.channelChunkHandlers.add(handler);
     return () => {
@@ -772,6 +1145,7 @@ export class AepClient {
     method: string,
     params?: unknown,
     onResult?: (result: unknown) => void,
+    route?: RouteTarget,
   ): Promise<unknown> {
     if (this.isClosed) {
       throw new AepError(AEP_ERROR_CODES.MOUNT_UNAVAILABLE, "Client transport is closed");
@@ -784,6 +1158,7 @@ export class AepClient {
       id,
       method,
       ...(params !== undefined ? { params } : {}),
+      ...(route !== undefined ? { route } : {}),
     };
     if (this.activeAdapter?.encodeEnvelope && method !== "session.initialize") {
       envelope = this.activeAdapter.encodeEnvelope(envelope);
@@ -874,8 +1249,194 @@ export class AepClient {
       return;
     }
 
+    if (decoded.kind === "request") {
+      void this.handleInboundRequest(decoded);
+      return;
+    }
+
     if (decoded.kind === "notification") {
       this.handleNotification(decoded);
+    }
+  }
+
+  private async handleInboundRequest(req: RequestEnvelope): Promise<void> {
+    const sendResponse = async (ok: boolean, payload: unknown): Promise<void> => {
+      if (this.transport.isClosed) {
+        return;
+      }
+      const env: ControlEnvelope = ok
+        ? {
+            protocolVersion: this.currentProtocolVersion,
+            kind: "response",
+            id: req.id,
+            ok: true,
+            result: payload,
+          }
+        : {
+            protocolVersion: this.currentProtocolVersion,
+            kind: "response",
+            id: req.id,
+            ok: false,
+            error: AepError.from(payload, AEP_ERROR_CODES.INTERNAL_ERROR).toJSON(),
+          };
+      const out = this.activeAdapter?.encodeEnvelope ? this.activeAdapter.encodeEnvelope(env) : env;
+      await this.transport.send(out).catch(() => {});
+    };
+
+    try {
+      if (req.method === "approval.request") {
+        const params = req.params as ApprovalRequestParams;
+        for (const h of this.approvalRequestHandlers) {
+          h(params);
+        }
+        if (this.options.onApprovalRequest) {
+          const decision = await this.options.onApprovalRequest(params);
+          await sendResponse(true, {
+            approvalId: params.approvalId,
+            decision: decision.decision,
+            ...(decision.comment !== undefined ? { comment: decision.comment } : {}),
+            ...(decision.receipt !== undefined ? { receipt: decision.receipt } : {}),
+          });
+        } else {
+          await sendResponse(true, { accepted: true, approvalId: params.approvalId });
+        }
+        return;
+      }
+
+      if (req.method === "script.exec") {
+        const res = await this.scriptRuntime.exec(
+          req.params as ScriptExecParams,
+          this.buildLocalScriptHostAbi(),
+          { isClient: true },
+        );
+        await sendResponse(true, res);
+        return;
+      }
+
+      if (!this.options.downstreamExport?.enabled || !this.exportTreeStore || !this.exportDataPlane) {
+        throw new AepError(
+          AEP_ERROR_CODES.DOWNSTREAM_EXPORT_DISABLED,
+          "Downstream exports are disabled on this client",
+        );
+      }
+
+      const exportSessionCtx: ServerSessionContext = {
+        sessionId: this.currentSession?.sessionId ?? "downstream-export",
+        role: "controller",
+        protocols: this.currentProtocols,
+        capabilities: this.currentCapabilities ?? buildCapabilities("aep-full"),
+        priorNodes: [],
+      };
+
+      const p = (req.params ?? {}) as Record<string, unknown>;
+      switch (req.method) {
+        case "tree.get": {
+          const path = (p["path"] as Path | undefined) ?? "/";
+          const includeHead = (p["includeHead"] as boolean | undefined) ?? true;
+          const node = this.exportTreeStore.getTree(path, p["maxDepth"] as number | undefined);
+          await sendResponse(true, {
+            ...(includeHead ? { head: this.exportTreeStore.getHead() } : {}),
+            node,
+          });
+          return;
+        }
+        case "tree.query": {
+          const q = p as unknown as TreeQueryParams;
+          const rootPath = q.rootPath ?? "/";
+          const target = this.exportTreeStore.getTree(rootPath);
+          const matches = querySubtree(target, rootPath, q, this.currentProtocols);
+          await sendResponse(true, paginateMatches(matches, q.cursor, q.limit));
+          return;
+        }
+        case "node.get": {
+          const path = p["path"] as Path;
+          const node = this.exportTreeStore.getNode(path, p["maxDepth"] as number | undefined);
+          await sendResponse(true, { path, resolvedPath: path, node });
+          return;
+        }
+        case "node.invoke": {
+          const path = p["path"] as Path;
+          const method = p["method"] as string;
+          const node = this.exportTreeStore.getNode(path);
+          const handler = this.options.downstreamExport.onInvoke;
+          if (!handler) {
+            throw new AepError(
+              AEP_ERROR_CODES.METHOD_NOT_FOUND,
+              `No downstream export invoke handler for "${method}" on "${path}"`,
+            );
+          }
+          const result = await handler(path, method, p["params"]);
+          await sendResponse(true, {
+            path,
+            resolvedPath: path,
+            method,
+            ...(node.revision !== undefined ? { revision: node.revision } : {}),
+            result,
+          });
+          return;
+        }
+        case "data.getBinary": {
+          const res = await this.exportDataPlane.getBinary(
+            p as unknown as GetBinaryParams,
+            exportSessionCtx,
+          );
+          await sendResponse(true, res);
+          return;
+        }
+        case "data.putBinary": {
+          const res = await this.exportDataPlane.putBinary(
+            p as unknown as PutBinaryParams,
+            exportSessionCtx,
+          );
+          await sendResponse(true, res);
+          return;
+        }
+        case "channel.open": {
+          const res = await this.exportDataPlane.openChannel(
+            p as unknown as ChannelOpenParams,
+            exportSessionCtx,
+            async (method, payload) => {
+              if (!this.transport.isClosed) {
+                const notif: NotificationEnvelope = {
+                  protocolVersion: this.currentProtocolVersion,
+                  kind: "notification",
+                  method,
+                  params: payload,
+                };
+                await this.transport.send(
+                  this.activeAdapter?.encodeEnvelope ? this.activeAdapter.encodeEnvelope(notif) : notif,
+                );
+              }
+            },
+          );
+          await sendResponse(true, res);
+          await this.exportDataPlane.activateSubscription(res.subscriptionId);
+          return;
+        }
+        case "channel.send": {
+          const res = await this.exportDataPlane.sendChannel(
+            p as unknown as ChannelSendParams,
+            exportSessionCtx,
+          );
+          await sendResponse(true, res);
+          return;
+        }
+        case "channel.close": {
+          const res = await this.exportDataPlane.closeChannel(
+            p["subscriptionId"] as string,
+            exportSessionCtx.sessionId,
+          );
+          await sendResponse(true, res);
+          return;
+        }
+        default:
+          throw new AepError(
+            AEP_ERROR_CODES.METHOD_NOT_FOUND,
+            `Unsupported downstream export method "${req.method}"`,
+          );
+      }
+    } catch (err) {
+      await sendResponse(false, err);
     }
   }
 
@@ -952,6 +1513,48 @@ export class AepClient {
       case "session.leaseUpdated": {
         const params = envelope.params as SessionLeaseUpdatedParams;
         for (const handler of this.leaseUpdatedHandlers) {
+          handler(params);
+        }
+        break;
+      }
+      case "mount.attached": {
+        const params = envelope.params as MountAttachedParams;
+        for (const handler of this.mountAttachedHandlers) {
+          handler(params);
+        }
+        break;
+      }
+      case "mount.detached": {
+        const params = envelope.params as MountDetachedParams;
+        for (const handler of this.mountDetachedHandlers) {
+          handler(params);
+        }
+        break;
+      }
+      case "mount.statusChanged": {
+        const params = envelope.params as MountStatusChangedParams;
+        for (const handler of this.mountStatusChangedHandlers) {
+          handler(params);
+        }
+        break;
+      }
+      case "approval.request": {
+        const params = envelope.params as ApprovalRequestParams;
+        for (const handler of this.approvalRequestHandlers) {
+          handler(params);
+        }
+        break;
+      }
+      case "identity.revoked": {
+        const params = envelope.params as IdentityRevokedParams;
+        for (const handler of this.identityRevokedHandlers) {
+          handler(params);
+        }
+        break;
+      }
+      case "access.invalidated": {
+        const params = envelope.params as AccessInvalidatedParams;
+        for (const handler of this.accessInvalidatedHandlers) {
           handler(params);
         }
         break;

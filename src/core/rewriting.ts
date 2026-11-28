@@ -1,9 +1,24 @@
 import { isValidPath, rebasePath } from "./path.js";
-import type { AepNode, BinaryRef, NodeState, Path, PropertyMap, StreamRef } from "./types.js";
+import {
+  META_KEYS,
+  type AepNode,
+  type BinaryRef,
+  type NodeState,
+  type Path,
+  type PropertyMap,
+  type StreamRef,
+} from "./types.js";
 
 export interface ParsedMountRefId {
   mountKey: string;
   downstreamRefId: string;
+}
+
+export interface RewriteNodeOptions {
+  stripMetaPrefixes?: readonly string[];
+  isolateUid?: boolean;
+  originPath?: Path;
+  preserveOrigin?: boolean;
 }
 
 const MOUNT_REF_PREFIX = "mount:";
@@ -59,7 +74,11 @@ function isDataPlaneRefObject(value: unknown): value is BinaryRef | StreamRef {
     return false;
   }
   const record = value as Record<string, unknown>;
-  return typeof record["refId"] === "string" && record["refId"].length > 0 && typeof record["mediaType"] === "string";
+  return (
+    typeof record["refId"] === "string" &&
+    record["refId"].length > 0 &&
+    typeof record["mediaType"] === "string"
+  );
 }
 
 export function rewriteValueRefsForUpstream(value: unknown, mountKey: string): unknown {
@@ -85,8 +104,13 @@ export function rewriteNodeForUpstream<T extends AepNode>(
   sourceRoot: Path,
   anchorPath: Path,
   mountKey: string,
-  stripMetaPrefixes?: readonly string[],
+  stripMetaPrefixesOrOptions?: readonly string[] | RewriteNodeOptions,
 ): T {
+  const opts: RewriteNodeOptions = Array.isArray(stripMetaPrefixesOrOptions)
+    ? { stripMetaPrefixes: stripMetaPrefixesOrOptions }
+    : (stripMetaPrefixesOrOptions as RewriteNodeOptions | undefined) ?? {};
+  const stripMetaPrefixes = opts.stripMetaPrefixes;
+
   const cloned = structuredClone(node);
 
   if (cloned.meta && stripMetaPrefixes && stripMetaPrefixes.length > 0) {
@@ -98,6 +122,24 @@ export function rewriteNodeForUpstream<T extends AepNode>(
     if (Object.keys(cloned.meta).length === 0) {
       delete cloned.meta;
     }
+  }
+
+  if (opts.preserveOrigin !== false && cloned.uid !== undefined) {
+    const existingOrigin = cloned.meta?.[META_KEYS.ORIGIN];
+    if (!existingOrigin) {
+      cloned.meta = {
+        ...(cloned.meta ?? {}),
+        [META_KEYS.ORIGIN]: {
+          providerId: mountKey,
+          originUid: cloned.uid,
+          ...(opts.originPath !== undefined ? { originPath: opts.originPath } : {}),
+        },
+      };
+    }
+  }
+
+  if (opts.isolateUid && cloned.uid !== undefined) {
+    cloned.uid = toUpstreamRefId(mountKey, cloned.uid);
   }
 
   if (cloned.properties) {
@@ -133,7 +175,14 @@ export function rewriteNodeForUpstream<T extends AepNode>(
 
   if (cloned.children) {
     cloned.children = cloned.children.map((child) =>
-      rewriteNodeForUpstream(child, sourceRoot, anchorPath, mountKey, stripMetaPrefixes),
+      rewriteNodeForUpstream(child, sourceRoot, anchorPath, mountKey, {
+        ...opts,
+        originPath: opts.originPath
+          ? opts.originPath === "/"
+            ? `/${child.id}`
+            : `${opts.originPath}/${child.id}`
+          : undefined,
+      }),
     ) as typeof cloned.children;
   }
 

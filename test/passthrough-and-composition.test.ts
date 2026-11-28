@@ -14,7 +14,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
         {
           id: "term",
           kind: "interface",
-          type: "desktop.terminal",
+          type: "desktop/terminal",
           properties: {
             capture: {
               binary: true,
@@ -35,7 +35,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
             {
               id: "term-link",
               kind: "view",
-              type: "text",
+              type: "view/text",
               properties: {
                 mediaType: "text/plain",
                 temporalMode: "dynamic",
@@ -47,7 +47,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
             {
               id: "scrollback",
               kind: "view",
-              type: "desktop.textLog",
+              type: "desktop/text-log",
               properties: {
                 mediaType: "text/plain",
                 temporalMode: "dynamic",
@@ -59,7 +59,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
             {
               id: "stdin",
               kind: "editable",
-              type: "desktop.commandInput",
+              type: "desktop/command-input",
               properties: {
                 mediaType: "text/plain",
               },
@@ -101,7 +101,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
         {
           id: "preview",
           kind: "interface",
-          type: "page",
+          type: "ui/page",
           children: [
             {
               id: "dom-root",
@@ -112,7 +112,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
             {
               id: "preview-shot",
               kind: "view",
-              type: "image",
+              type: "view/image",
               properties: {
                 mediaType: "image/png",
                 temporalMode: "static",
@@ -133,13 +133,13 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
       {
         id: "header",
         kind: "structure",
-        type: "heading",
+        type: "doc/heading",
         properties: { level: 1 },
         children: [
           {
             id: "title",
             kind: "view",
-            type: "text",
+            type: "view/text",
             properties: { mediaType: "text/plain", temporalMode: "static" },
             state: { value: "Docs" },
           },
@@ -148,7 +148,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
       {
         id: "btn",
         kind: "control",
-        type: "button",
+        type: "control/button",
         properties: { label: "Go" },
         methods: [{ name: "invoke", sideEffects: "write" }],
       },
@@ -161,36 +161,36 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
         {
           id: "workstation",
           kind: "ou",
-          type: "desktop.host",
+          type: "desktop/host",
           children: [
             {
               id: "ide",
               kind: "interface",
-              type: "window",
+              type: "ui/window",
               properties: { title: "IDE" },
               children: [
                 {
                   id: "layout",
                   kind: "structure",
-                  type: "grid",
+                  type: "layout/grid",
                   properties: { columns: 3 },
                   children: [
                     {
                       id: "editor",
                       kind: "editable",
-                      type: "textArea",
+                      type: "input/textarea",
                       properties: { mediaType: "text/plain" },
                       state: { value: "fn main() {}" },
                     },
                     {
                       id: "term",
                       kind: "interface",
-                      type: "desktop.terminal",
+                      type: "desktop/terminal",
                     },
                     {
                       id: "preview",
                       kind: "interface",
-                      type: "page",
+                      type: "ui/page",
                     },
                   ],
                 },
@@ -308,7 +308,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
         {
           id: "gripper-loop",
           kind: "channel",
-          type: "robotics.gripper",
+          type: "robotics/gripper",
           mediaType: "application/x-gripper-servo",
           direction: "duplex",
           deliveryMode: "stream",
@@ -333,12 +333,12 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
         {
           id: "head",
           kind: "ou",
-          type: "robotics.head",
+          type: "robotics/head",
           children: [
             {
               id: "left-eye",
               kind: "channel",
-              type: "robotics.camera",
+              type: "robotics/camera",
               mediaType: "video/h264",
               direction: "sense",
               deliveryMode: "stream",
@@ -349,7 +349,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
         {
           id: "right-arm",
           kind: "ou",
-          type: "robotics.limb",
+          type: "robotics/limb",
         },
       ],
     });
@@ -370,7 +370,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
         {
           id: "shell",
           kind: "interface",
-          type: "desktop.terminal",
+          type: "desktop/terminal",
           methods: [{ name: "run", sideEffects: "write" }],
         },
       ],
@@ -390,11 +390,11 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
 
     const composite = new AepCompositeClient();
     await composite.mountServer("robot", robotClient, {
-      type: "robotics.body",
+      type: "robotics/body",
       methods: [{ name: "robotics.estop", sideEffects: "write" }],
     });
     await composite.mountServer("cloud-workspace", cloudClient, {
-      type: "desktop.host",
+      type: "desktop/host",
     });
 
     const fullTree = await composite.getTree({ path: "/" });
@@ -444,7 +444,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
             {
               id: "ctrl",
               kind: "editable",
-              type: "textField",
+              type: "input/text",
               properties: { mediaType: "text/plain" },
               methods: [{ name: "mutate", sideEffects: "write" }],
             },
@@ -458,7 +458,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
             {
               id: "slow",
               kind: "view",
-              type: "text",
+              type: "view/text",
               properties: { mediaType: "text/plain", temporalMode: "static" },
               methods: [{ name: "hang", sideEffects: "read" }],
             },
@@ -561,12 +561,12 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
         {
           id: "win",
           kind: "interface",
-          type: "window",
+          type: "ui/window",
           children: [
             {
               id: "player",
               kind: "component",
-              type: "media.videoPlayer",
+              type: "media/video-player",
               state: { playbackState: "paused" },
               children: [
                 {
@@ -584,7 +584,7 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
                 {
                   id: "viewport",
                   kind: "view",
-                  type: "videoSurface",
+                  type: "view/video-surface",
                   state: { channelRef: "/win/player/video-out" },
                 },
               ],
@@ -608,12 +608,12 @@ describe("Passthrough Mounting and Multi-Root Composition", () => {
             {
               id: "win",
               kind: "interface",
-              type: "window",
+              type: "ui/window",
               children: [
                 {
                   id: "grid",
                   kind: "structure",
-                  type: "grid",
+                  type: "layout/grid",
                 },
               ],
             },

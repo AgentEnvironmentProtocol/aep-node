@@ -1,26 +1,43 @@
 import { randomUUID } from "node:crypto";
+import type { AepClient } from "../client/client.js";
 import { AEP_ERROR_CODES, AepError } from "../core/errors.js";
-import { isPathWithin, isValidNamespacedIdent, isValidPath, parsePath, rebasePath } from "../core/path.js";
-import { buildCapabilities, negotiateCapabilities } from "../core/profiles.js";
-import { synthesizeRenderMinimal } from "../core/render-minimal.js";
+import { isPathWithin, isValidNamespacedIdent, isValidPath, parsePath, rebasePath, splitParentPath } from "../core/path.js";
+import {
+  buildCapabilities,
+  buildProtocols,
+  hasProtocol,
+  hasProtocolFeature,
+  negotiateCapabilities,
+  negotiateProtocols,
+} from "../core/profiles.js";
+import { hitTestLayout, isRenderableNode, synthesizeRenderMinimal, validateRenderSettings } from "../core/render-minimal.js";
 import { cloneNode, paginateMatches, querySubtree } from "../core/tree-utils.js";
 import {
   AEP_PROTOCOL_VERSION,
   HEAD_KEYS,
+  type AccessCheckParams,
+  type AccessGetPolicyParams,
+  type AccessListApprovalsParams,
+  type AccessPatchRulesParams,
+  type AccessResolveBatchParams,
+  type AccessResolveParams,
+  type AccessSetPolicyParams,
   type AepNode,
   type AepValue,
   type AllowedFactor,
+  type ApprovalRequestParams,
+  type ApprovalResolveParams,
   type AuthChallenge,
   type BinaryRef,
   type BodyChild,
   type CapabilitiesObject,
   type ChannelCloseParams,
+  type ChannelConfigureParams,
   type ChannelOpenParams,
   type ChannelSampleParams,
   type ChannelSeekParams,
   type ChannelSendParams,
   type ControlEnvelope,
-  type DataRenderOptions,
   type DataRenderParams,
   type DataRenderResult,
   type ElevationAuditRecord,
@@ -29,6 +46,8 @@ import {
   type ElevationLevel,
   type ElevationSpec,
   type GetBinaryParams,
+  type IdentityDelegateParams,
+  type IdentityRevokeParams,
   type LeaseMode,
   type MetaMap,
   type NodeGetParams,
@@ -37,7 +56,19 @@ import {
   type NodeLoadChildrenResult,
   type NotificationEnvelope,
   type Path,
-  type RenderMode,
+  type PeerConnectParams,
+  type PeerConnectResult,
+  type PriorNode,
+  type ProtocolMap,
+  type PutBinaryParams,
+  type RenderFidelity,
+  type RenderHitTestParams,
+  type RenderSettings,
+  type RouteTarget,
+  type ScriptDefineMethodParams,
+  type ScriptExecParams,
+  type ScriptListMethodsParams,
+  type ScriptRemoveMethodParams,
   type SecurityDescriptor,
   type ServerInfo,
   type SessionAcquireLeaseParams,
@@ -58,8 +89,16 @@ import {
   type SessionResumeParams,
   type SessionResumeResult,
   type SessionRole,
+  type SideEffect,
+  type SuiteProfileName,
   type TreeGetParams,
+  type TreeListMountsParams,
+  type TreeMountParams,
+  type TreeMountResult,
   type TreeQueryParams,
+  type TreeSiblingsParams,
+  type TreeType,
+  type TreeUnmountParams,
 } from "../core/types.js";
 import { validateNode, validateNodeCapabilities } from "../core/validation.js";
 import {
@@ -67,15 +106,20 @@ import {
   negotiateProtocolVersion,
   type ProtocolVersionAdapter,
 } from "../core/version.js";
+import { createMemoryTransportPair } from "../transport/memory.js";
 import type { Transport, TransportServer } from "../transport/types.js";
+import { AccessControlManager, type AccessControlOptions } from "./access.js";
 import {
   DataPlaneManager,
   type BinaryProviderFn,
   type ChannelChunkInput,
+  type PutBinaryHandlerFn,
   type ServerChannelHandler,
   type ServerSessionContext,
 } from "./data-plane.js";
+import { IdentityManager } from "./identity.js";
 import { ServerMountManager, type ServerMountOptions } from "./mount-manager.js";
+import { ScriptRuntimeManager, type ScriptHostAbi, type ScriptRuntimeOptions } from "./scripting.js";
 import { TreeStore } from "./tree-store.js";
 
 export interface MethodHandlerContext {
@@ -117,8 +161,8 @@ export type ServerChildrenLoader = (
 export interface ServerRenderRequest {
   readonly path: Path;
   readonly node: AepNode;
-  readonly mode: RenderMode;
-  readonly params?: DataRenderOptions;
+  readonly fidelity: RenderFidelity;
+  readonly settings?: RenderSettings;
 }
 
 export type ServerRenderHandler = (
@@ -130,6 +174,7 @@ export type ServerRenderHandler = (
       | {
           mediaType: string;
           data: Uint8Array | string;
+          dimensions?: { width: number; height: number };
           reference?: BinaryRef;
           pathMap?: Record<string, Path>;
         }
@@ -138,6 +183,7 @@ export type ServerRenderHandler = (
   | {
       mediaType: string;
       data: Uint8Array | string;
+      dimensions?: { width: number; height: number };
       reference?: BinaryRef;
       pathMap?: Record<string, Path>;
     };
@@ -163,6 +209,17 @@ export interface ServerElevationOptions {
   onAudit?: (record: ElevationAuditRecord) => void;
 }
 
+export interface ServerApprovalOptions {
+  enabled?: boolean;
+  target?: "downstream-client" | "local-ui" | "external-webhook" | "external-aep";
+  timeoutMs?: number;
+  requireSignedReceipt?: boolean;
+  onApprovalRequest?: (
+    request: ApprovalRequestParams,
+    session: ServerSessionContext,
+  ) => Promise<{ decision: "approved" | "denied"; comment?: string; receipt?: string }>;
+}
+
 export interface AepServerSecurityOptions {
   allowedModes?: string[];
   allowInsecureTransport?: boolean;
@@ -183,15 +240,44 @@ export interface AepServerSecurityOptions {
   elevation?: ServerElevationOptions;
 }
 
+export interface AepServerDynamicMountsOptions {
+  enabled?: boolean;
+  allowPushMounts?: boolean;
+  allowedAnchors?: Path[];
+  maxMounts?: number;
+}
+
+export type ServerConnectionResolver = (
+  connection: Record<string, unknown> | string,
+  params: TreeMountParams,
+  session: ServerSessionContext,
+) => Promise<AepClient> | AepClient;
+
+export type PeerBrokerFn = (
+  params: PeerConnectParams,
+  session: ServerSessionContext,
+) => Promise<PeerConnectResult> | PeerConnectResult;
+
 export interface AepServerOptions {
   serverInfo?: ServerInfo;
   protocolVersions?: string[];
   versionAdapters?: ProtocolVersionAdapter[];
   allowCompatibleMinorVersions?: boolean;
-  capabilities?: "aep-core-static" | "aep-core-streaming" | Partial<CapabilitiesObject>;
+  profile?: SuiteProfileName;
+  protocols?: ProtocolMap;
+  capabilities?: SuiteProfileName | Partial<CapabilitiesObject>;
+  treeType?: TreeType;
   head?: MetaMap;
   body?: BodyChild[];
   security?: AepServerSecurityOptions;
+  dynamicMounts?: AepServerDynamicMountsOptions;
+  authorizationHook?: AccessControlOptions;
+  approvalHook?: ServerApprovalOptions;
+  scripting?: ScriptRuntimeOptions;
+  identity?: IdentityManager;
+  connectionResolver?: ServerConnectionResolver;
+  peerBroker?: PeerBrokerFn;
+  onPutBinary?: PutBinaryHandlerFn;
   originId?: string;
 }
 
@@ -200,6 +286,7 @@ export interface ServerSessionHandle {
   readonly initialized: boolean;
   readonly protocolVersion?: string;
   readonly role?: SessionRole;
+  readonly protocols?: ProtocolMap;
   readonly capabilities?: CapabilitiesObject;
   close(reason?: string): Promise<void>;
 }
@@ -207,6 +294,7 @@ export interface ServerSessionHandle {
 interface PendingChallengeAuth {
   selectedVersion: string;
   requestedParams: SessionInitializeParams;
+  negotiatedProtocols: ProtocolMap;
   negotiatedCaps: CapabilitiesObject;
   challenge: AuthChallenge;
   verify: ChallengeIssuerResult["verify"];
@@ -238,6 +326,12 @@ interface InternalLease {
   expiresAt: string;
 }
 
+interface OutboundPendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
 interface InternalSession {
   sessionId: string;
   transport: Transport;
@@ -250,10 +344,16 @@ interface InternalSession {
   versionAdapter?: ProtocolVersionAdapter;
   role: SessionRole;
   policy: SessionPolicy;
+  protocols: ProtocolMap;
   capabilities: CapabilitiesObject;
+  priorNodes: PriorNode[];
+  downstreamExportEnabled: boolean;
+  downstreamExportProtocols?: ProtocolMap;
   security: SecurityDescriptor;
   resumeToken?: string;
   outboundSeq: number;
+  outboundReqSeq: number;
+  pendingOutboundRequests: Map<string, OutboundPendingRequest>;
   notificationHistory: Array<{ seq: number; envelope: NotificationEnvelope }>;
   pendingAuth?: PendingChallengeAuth;
   activeGrants: Map<string, InternalElevationGrant>;
@@ -265,7 +365,7 @@ interface InternalSession {
 
 const DEFAULT_SERVER_INFO: ServerInfo = {
   name: "aep-node-server",
-  version: "1.0.0-beta.0",
+  version: "0.2.0-beta.0",
 };
 
 const ELEVATION_RANK: Record<ElevationLevel, number> = {
@@ -279,14 +379,38 @@ const DEFAULT_LEASE_DURATION_MS = 30_000;
 const DEFAULT_ELEVATION_MAX_DURATION_MS = 300_000;
 const DEFAULT_REPLAY_WINDOW = 1000;
 
+function isDelegationTokenCandidate(token: string): boolean {
+  try {
+    const raw = Buffer.from(token, "base64url").toString("utf8");
+    const parsed = JSON.parse(raw) as { root?: unknown; caveats?: unknown } | null;
+    return Boolean(
+      parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.root === "object" &&
+        parsed.root !== null &&
+        Array.isArray(parsed.caveats),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class AepServer {
   readonly originId: string;
   private readonly serverInfo: ServerInfo;
   private readonly supportedVersions: string[];
   private readonly versionAdapters: ProtocolVersionAdapter[];
   private readonly allowCompatibleMinorVersions: boolean;
+  private readonly serverProtocols: ProtocolMap;
   private readonly serverCapabilities: CapabilitiesObject;
   private readonly securityOptions?: AepServerSecurityOptions;
+  private readonly dynamicMountsOptions: AepServerDynamicMountsOptions;
+  private readonly approvalOptions?: ServerApprovalOptions;
+  private readonly accessControl: AccessControlManager;
+  private readonly identityManager: IdentityManager;
+  private readonly scriptRuntime: ScriptRuntimeManager;
+  private readonly connectionResolver?: ServerConnectionResolver;
+  private readonly peerBroker?: PeerBrokerFn;
   private readonly treeStore: TreeStore;
   private readonly dataPlane: DataPlaneManager;
   private readonly mountManager: ServerMountManager;
@@ -299,6 +423,7 @@ export class AepServer {
   private fallbackChildrenLoader?: ServerChildrenLoader;
   private readonly renderHandlers = new Map<Path, ServerRenderHandler>();
   private fallbackRenderHandler?: ServerRenderHandler;
+  private readonly inlineMountServers: AepServer[] = [];
   private activeControllerSessionId: string | null = null;
   private closed = false;
 
@@ -311,13 +436,42 @@ export class AepServer {
       options.protocolVersions,
       this.versionAdapters,
     );
-    this.serverCapabilities = buildCapabilities(options.capabilities);
+    const profileName: SuiteProfileName | undefined =
+      options.profile ??
+      (typeof options.capabilities === "string" ? options.capabilities : undefined);
+    this.serverProtocols = buildProtocols(
+      options.protocols ?? profileName ?? "aep-full",
+      options.protocols,
+    );
+    this.serverCapabilities = buildCapabilities(options.capabilities ?? profileName ?? "aep-full");
     this.securityOptions = options.security;
+    this.dynamicMountsOptions = options.dynamicMounts ?? {
+      enabled: true,
+      allowPushMounts: true,
+    };
+    this.approvalOptions = options.approvalHook;
+    this.accessControl = new AccessControlManager({
+      ...options.authorizationHook,
+      onInvalidated: async (ev) => {
+        await options.authorizationHook?.onInvalidated?.(ev);
+        await this.broadcastNotification("access.invalidated", ev);
+      },
+    });
+    if (this.accessControl.isEnforcing()) {
+      this.serverCapabilities.security.authorizationHook =
+        this.accessControl.mode === "local-static" ? "local-static" : "external";
+    }
+    this.identityManager = options.identity ?? new IdentityManager();
+    this.scriptRuntime = new ScriptRuntimeManager(options.scripting);
+    this.connectionResolver = options.connectionResolver;
+    this.peerBroker = options.peerBroker;
 
     const initialHead: MetaMap = {
       ...(options.head ?? {}),
       [HEAD_KEYS.PROTOCOL_VERSION]: this.supportedVersions[0] ?? AEP_PROTOCOL_VERSION,
+      ...(options.treeType !== undefined ? { [HEAD_KEYS.TREE_TYPE]: options.treeType } : {}),
       [HEAD_KEYS.SERVER_INFO]: this.serverInfo as unknown as AepValue,
+      [HEAD_KEYS.PROTOCOLS]: this.serverProtocols as unknown as AepValue,
       [HEAD_KEYS.CAPABILITIES]: this.serverCapabilities as unknown as AepValue,
       [HEAD_KEYS.PROFILES]: this.serverCapabilities.profile ? [this.serverCapabilities.profile] : [],
       [HEAD_KEYS.ORIGIN_ID]: this.originId,
@@ -330,8 +484,12 @@ export class AepServer {
       this.serverCapabilities,
     );
     this.dataPlane = new DataPlaneManager(this.treeStore);
+    if (options.onPutBinary) {
+      this.dataPlane.onPutBinary(options.onPutBinary);
+    }
     this.mountManager = new ServerMountManager(this.treeStore, {
       getCapabilities: () => this.serverCapabilities,
+      getProtocols: () => this.serverProtocols,
       getOriginId: () => this.originId,
       broadcastNotification: (method, params) => this.broadcastNotification(method, params),
       onMountHeadsChanged: () => this.syncMountHeadMetadata(),
@@ -340,6 +498,10 @@ export class AepServer {
 
   get protocolVersions(): string[] {
     return [...this.supportedVersions];
+  }
+
+  get protocols(): ProtocolMap {
+    return structuredClone(this.serverProtocols);
   }
 
   get capabilities(): CapabilitiesObject {
@@ -371,7 +533,10 @@ export class AepServer {
       protocolVersion: this.supportedVersions[0] ?? AEP_PROTOCOL_VERSION,
       role: "observer",
       policy,
+      protocols: structuredClone(this.serverProtocols),
       capabilities: structuredClone(this.serverCapabilities),
+      priorNodes: [],
+      downstreamExportEnabled: false,
       security: {
         mode: this.serverCapabilities.security.mode,
         ...(this.serverCapabilities.security.reserved !== undefined
@@ -379,6 +544,8 @@ export class AepServer {
           : {}),
       },
       outboundSeq: 0,
+      outboundReqSeq: 1,
+      pendingOutboundRequests: new Map(),
       notificationHistory: [],
       activeGrants: new Map(),
       pendingElevationChallenges: new Map(),
@@ -400,6 +567,9 @@ export class AepServer {
       },
       get role() {
         return session.initialized ? session.role : undefined;
+      },
+      get protocols() {
+        return session.initialized ? structuredClone(session.protocols) : undefined;
       },
       get capabilities() {
         return session.initialized ? structuredClone(session.capabilities) : undefined;
@@ -474,6 +644,7 @@ export class AepServer {
     }
     this.closed = true;
     await this.mountManager.closeAll();
+    await Promise.all(this.inlineMountServers.map((s) => s.close().catch(() => {})));
     const active = [...this.sessions.values()];
     await Promise.all(
       active.map((session) => {
@@ -540,12 +711,12 @@ export class AepServer {
     await this.dataPlane.pushSubscriptionChunk(subscriptionId, chunk);
   }
 
-  async mount(options: ServerMountOptions): Promise<{ anchorPath: Path; mountKey: string }> {
+  async mount(options: ServerMountOptions) {
     return await this.mountManager.mount(options);
   }
 
-  async unmount(anchorPath: Path): Promise<void> {
-    await this.mountManager.unmount(anchorPath);
+  async unmount(anchorPathOrParams: Path | TreeUnmountParams) {
+    return await this.mountManager.unmount(anchorPathOrParams);
   }
 
   async updateHead(patch: MetaMap): Promise<MetaMap> {
@@ -693,6 +864,136 @@ export class AepServer {
     await this.sendNotification(session, "session.authExpiring", { expiresAt, remainingMs });
   }
 
+  async sendDownstreamRequest<T = unknown>(
+    sessionId: string,
+    method: string,
+    params?: unknown,
+    route: RouteTarget = { target: "downstream" },
+    timeoutMs = 30_000,
+  ): Promise<T> {
+    const session = this.sessions.get(sessionId);
+    if (!session || !session.initialized || session.closed || session.transport.isClosed) {
+      throw new AepError(AEP_ERROR_CODES.MOUNT_UNAVAILABLE, `Session "${sessionId}" unavailable`);
+    }
+    if (route.target === "downstream" && !session.downstreamExportEnabled && method !== "approval.request") {
+      throw new AepError(
+        AEP_ERROR_CODES.DOWNSTREAM_EXPORT_DISABLED,
+        `Downstream exports are disabled on session "${sessionId}"`,
+      );
+    }
+
+    const id = `srv-req-${session.outboundReqSeq++}`;
+    const envelope: ControlEnvelope = {
+      protocolVersion: session.protocolVersion,
+      kind: "request",
+      id,
+      method,
+      ...(params !== undefined ? { params } : {}),
+      route,
+    };
+
+    return await new Promise<T>((resolve, reject) => {
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              session.pendingOutboundRequests.delete(id);
+              reject(
+                new AepError(
+                  method === "approval.request"
+                    ? AEP_ERROR_CODES.APPROVAL_TIMEOUT
+                    : AEP_ERROR_CODES.MOUNT_TIMEOUT,
+                  `Downstream request "${method}" timed out after ${timeoutMs}ms`,
+                ),
+              );
+            }, timeoutMs)
+          : undefined;
+
+      session.pendingOutboundRequests.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+
+      void session.transport.send(this.encodeOutboundEnvelope(session, envelope)).catch((err) => {
+        const pending = session.pendingOutboundRequests.get(id);
+        if (pending) {
+          session.pendingOutboundRequests.delete(id);
+          if (pending.timer) clearTimeout(pending.timer);
+          pending.reject(AepError.from(err, AEP_ERROR_CODES.MOUNT_UNAVAILABLE));
+        }
+      });
+    });
+  }
+
+  async requestApproval(
+    sessionId: string,
+    params: Omit<ApprovalRequestParams, "approvalId" | "expiresAt"> & {
+      approvalId?: string;
+      expiresAt?: string;
+    },
+  ): Promise<{ approvalId: string; decision: "approved" | "denied" }> {
+    const session = this.sessions.get(sessionId);
+    if (!session || !session.initialized || session.closed) {
+      throw new AepError(AEP_ERROR_CODES.MOUNT_UNAVAILABLE, `Session "${sessionId}" unavailable`);
+    }
+    const timeoutMs = this.approvalOptions?.timeoutMs ?? 120_000;
+    const pending = this.accessControl.registerApprovalPending({
+      ...params,
+      timeoutMs,
+      ...(session.security.principal && !params.principal
+        ? { principal: session.security.principal }
+        : {}),
+      ...(session.priorNodes.length > 0 && !params.priorNodes
+        ? { priorNodes: session.priorNodes }
+        : {}),
+    });
+    void pending.promise.catch(() => undefined);
+
+    if (this.approvalOptions?.onApprovalRequest) {
+      const res = await this.approvalOptions.onApprovalRequest(
+        pending.request,
+        this.toSessionContext(session),
+      );
+      this.accessControl.resolveApproval({
+        approvalId: pending.approvalId,
+        decision: res.decision,
+        ...(res.comment !== undefined ? { comment: res.comment } : {}),
+        ...(res.receipt !== undefined ? { receipt: res.receipt } : {}),
+      });
+      const resolved = await pending.promise;
+      return { approvalId: pending.approvalId, decision: resolved.decision };
+    }
+
+    try {
+      const response = (await this.sendDownstreamRequest(
+        sessionId,
+        "approval.request",
+        pending.request,
+        { target: "downstream" },
+        timeoutMs,
+      )) as ApprovalResolveParams | undefined;
+
+      if (response && (response.decision === "approved" || response.decision === "denied")) {
+        this.accessControl.resolveApproval({
+          approvalId: pending.approvalId,
+          decision: response.decision,
+          ...(response.approver !== undefined ? { approver: response.approver } : {}),
+          ...(response.comment !== undefined ? { comment: response.comment } : {}),
+          ...(response.receipt !== undefined ? { receipt: response.receipt } : {}),
+        });
+      }
+    } catch (err) {
+      if (err instanceof AepError && err.code === AEP_ERROR_CODES.APPROVAL_TIMEOUT) {
+        this.accessControl.expireApproval(pending.approvalId);
+        throw err;
+      }
+      // Wait for explicit approval.resolve RPC if client returned ack or async resolution
+    }
+
+    const finalRes = await pending.promise;
+    return { approvalId: pending.approvalId, decision: finalRes.decision };
+  }
+
   async resolveElevation(
     grantId: string,
     status: "granted" | "denied" | "expired" | "revoked",
@@ -779,8 +1080,12 @@ export class AepServer {
       ...baseHead,
       [HEAD_KEYS.PROTOCOL_VERSION]: session.protocolVersion,
       [HEAD_KEYS.SERVER_INFO]: this.serverInfo as unknown as AepValue,
+      [HEAD_KEYS.PROTOCOLS]: session.protocols as unknown as AepValue,
       [HEAD_KEYS.CAPABILITIES]: session.capabilities as unknown as AepValue,
       [HEAD_KEYS.PROFILES]: session.capabilities.profile ? [session.capabilities.profile] : [],
+      ...(session.priorNodes.length > 0
+        ? { [HEAD_KEYS.PRIOR_NODES]: session.priorNodes as unknown as AepValue }
+        : {}),
       [HEAD_KEYS.SESSION]: {
         sessionId: session.sessionId,
         role: session.role,
@@ -798,7 +1103,9 @@ export class AepServer {
     return {
       sessionId: session.sessionId,
       role: session.role,
+      protocols: session.protocols,
       capabilities: session.capabilities,
+      priorNodes: session.priorNodes,
       peerIdentity: session.transport.peerIdentity,
       principal: session.security.principal,
     };
@@ -851,7 +1158,27 @@ export class AepServer {
     session: InternalSession,
     envelope: ControlEnvelope,
   ): Promise<void> {
-    if (session.closed || envelope.kind !== "request") {
+    if (session.closed) {
+      return;
+    }
+
+    if (envelope.kind === "response") {
+      const pending = session.pendingOutboundRequests.get(envelope.id);
+      if (pending) {
+        session.pendingOutboundRequests.delete(envelope.id);
+        if (pending.timer) {
+          clearTimeout(pending.timer);
+        }
+        if (envelope.ok) {
+          pending.resolve(envelope.result);
+        } else {
+          pending.reject(AepError.from(envelope.error));
+        }
+      }
+      return;
+    }
+
+    if (envelope.kind !== "request") {
       return;
     }
 
@@ -886,6 +1213,7 @@ export class AepServer {
         session,
         decodedEnvelope.method,
         decodedEnvelope.params,
+        decodedEnvelope.route,
       );
       if ((!session.closed || decodedEnvelope.method === "session.resume") && !replyTransport.isClosed) {
         await replyTransport.send(
@@ -961,10 +1289,89 @@ export class AepServer {
     }
   }
 
+  private async enforcePep(
+    session: InternalSession,
+    targetPath: Path,
+    operation: string,
+    sideEffects: SideEffect,
+    node?: AepNode,
+    grantId?: string,
+    routeTarget: RouteTarget["target"] = "upstream",
+  ): Promise<ElevationSpec | undefined> {
+    if (!this.accessControl.isEnforcing() && !session.security.principal?.effectiveCaveats) {
+      return undefined;
+    }
+    const res = await this.accessControl.resolve({
+      principal: session.security.principal,
+      sessionRole: session.role,
+      priorNodes: session.priorNodes,
+      routeTarget,
+      targetPath,
+      nodeKind: node?.kind,
+      nodeType: node?.type,
+      locality: node?.locality,
+      operation,
+      sideEffects,
+      grantId,
+    });
+    if (res.effect === "deny") {
+      throw new AepError(
+        AEP_ERROR_CODES.ACCESS_DENIED,
+        `Access denied for "${operation}" on "${targetPath}"${res.ruleId ? ` (rule: ${res.ruleId})` : ""}`,
+      );
+    }
+    if (res.effect === "elevate") {
+      return res.elevation ?? { level: "confirm", allowedFactors: ["human-approval", "external-hook"] };
+    }
+    return undefined;
+  }
+
+  private async routeSiblingRequest(
+    session: InternalSession,
+    method: string,
+    rawParams: unknown,
+    route: RouteTarget,
+  ): Promise<unknown> {
+    if (!hasProtocol(session.protocols, "aep-mesh")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'Sibling routing requires "aep-mesh"');
+    }
+    if (!route.siblingId) {
+      throw new AepError(AEP_ERROR_CODES.SIBLING_NOT_FOUND, "route.siblingId is required");
+    }
+    const mount = this.mountManager.findMountByIdOrSibling(route.siblingId);
+    if (!mount) {
+      throw new AepError(
+        AEP_ERROR_CODES.SIBLING_NOT_FOUND,
+        `Sibling "${route.siblingId}" not found`,
+      );
+    }
+    const client = this.mountManager.getClientForMount(mount);
+    const paramsObj = (rawParams ?? {}) as Record<string, unknown>;
+    const sideEffects: SideEffect =
+      method === "data.getBinary" || method === "tree.get" || method === "node.get" ? "read" : "write";
+    const targetPath = typeof paramsObj["path"] === "string" ? paramsObj["path"] : "/";
+    await this.enforcePep(session, targetPath, method, sideEffects, undefined, undefined, "sibling");
+
+    switch (method) {
+      case "node.invoke":
+        return await client.invoke(paramsObj as unknown as NodeInvokeParams);
+      case "data.getBinary":
+        return await client.getBinary(paramsObj as unknown as GetBinaryParams);
+      case "data.putBinary":
+        return await client.putBinary(paramsObj as unknown as PutBinaryParams);
+      default:
+        throw new AepError(
+          AEP_ERROR_CODES.METHOD_NOT_FOUND,
+          `Method "${method}" is not supported over sibling routing`,
+        );
+    }
+  }
+
   private async dispatchRequest(
     session: InternalSession,
     method: string,
     rawParams: unknown,
+    route?: RouteTarget,
   ): Promise<unknown> {
     if (method === "session.initialize") {
       return await this.handleSessionInitialize(session, rawParams as SessionInitializeParams);
@@ -994,6 +1401,14 @@ export class AepServer {
 
     this.checkCredentialNotExpired(session, method);
 
+    if (route?.target === "sibling") {
+      return await this.routeSiblingRequest(session, method, rawParams, route);
+    }
+    if (route?.target === "downstream") {
+      const targetSession = route.hopId ? this.sessions.get(route.hopId) ?? session : session;
+      return await this.sendDownstreamRequest(targetSession.sessionId, method, rawParams, route);
+    }
+
     switch (method) {
       case "session.close": {
         const _params = rawParams as SessionCloseParams | undefined;
@@ -1007,10 +1422,22 @@ export class AepServer {
         return await this.handleSessionElevate(session, rawParams as SessionElevateParams);
       case "session.dropElevation":
         return await this.handleSessionDropElevation(session, rawParams as SessionDropElevationParams);
+      case "approval.resolve":
+        return this.accessControl.resolveApproval(rawParams as ApprovalResolveParams);
       case "tree.get":
         return await this.handleTreeGet(session, (rawParams ?? {}) as TreeGetParams);
       case "tree.query":
         return await this.handleTreeQuery(session, (rawParams ?? {}) as TreeQueryParams);
+      case "tree.mount":
+        return await this.handleTreeMount(session, rawParams as TreeMountParams);
+      case "tree.unmount":
+        return await this.handleTreeUnmount(session, rawParams as TreeUnmountParams);
+      case "tree.listMounts":
+        return await this.handleTreeListMounts(session, (rawParams ?? {}) as TreeListMountsParams);
+      case "tree.siblings":
+        return await this.handleTreeSiblings(session, (rawParams ?? {}) as TreeSiblingsParams);
+      case "peer.connect":
+        return await this.handlePeerConnect(session, rawParams as PeerConnectParams);
       case "node.get":
         return await this.handleNodeGet(session, rawParams as NodeGetParams);
       case "node.loadChildren":
@@ -1019,10 +1446,16 @@ export class AepServer {
         return await this.handleNodeInvoke(session, rawParams as NodeInvokeParams);
       case "data.getBinary":
         return await this.handleDataGetBinary(session, rawParams as GetBinaryParams);
+      case "data.putBinary":
+        return await this.handleDataPutBinary(session, rawParams as PutBinaryParams);
       case "data.render":
         return await this.handleDataRender(session, rawParams as DataRenderParams);
+      case "render.hitTest":
+        return await this.handleRenderHitTest(session, rawParams as RenderHitTestParams);
       case "channel.open":
         return await this.handleChannelOpen(session, rawParams as ChannelOpenParams);
+      case "channel.configure":
+        return await this.handleChannelConfigure(session, rawParams as ChannelConfigureParams);
       case "channel.send":
         return await this.handleChannelSend(session, rawParams as ChannelSendParams);
       case "channel.seek":
@@ -1031,6 +1464,34 @@ export class AepServer {
         return await this.handleChannelSample(session, rawParams as ChannelSampleParams);
       case "channel.close":
         return await this.handleChannelClose(session, rawParams as ChannelCloseParams);
+      case "script.exec":
+        return await this.handleScriptExec(session, rawParams as ScriptExecParams);
+      case "script.defineMethod":
+        return await this.handleScriptDefineMethod(session, rawParams as ScriptDefineMethodParams);
+      case "script.removeMethod":
+        return await this.handleScriptRemoveMethod(session, rawParams as ScriptRemoveMethodParams);
+      case "script.listMethods":
+        return await this.handleScriptListMethods(session, (rawParams ?? {}) as ScriptListMethodsParams);
+      case "identity.whoami":
+        return this.handleIdentityWhoami(session);
+      case "identity.delegate":
+        return this.handleIdentityDelegate(session, rawParams as IdentityDelegateParams);
+      case "identity.revoke":
+        return await this.handleIdentityRevoke(session, rawParams as IdentityRevokeParams);
+      case "access.check":
+        return await this.handleAccessCheck(session, rawParams as AccessCheckParams);
+      case "access.resolve":
+        return await this.handleAccessResolve(session, rawParams as AccessResolveParams);
+      case "access.resolveBatch":
+        return await this.handleAccessResolveBatch(session, rawParams as AccessResolveBatchParams);
+      case "access.getPolicy":
+        return this.handleAccessGetPolicy(session, (rawParams ?? {}) as AccessGetPolicyParams);
+      case "access.setPolicy":
+        return await this.handleAccessSetPolicy(session, rawParams as AccessSetPolicyParams);
+      case "access.patchRules":
+        return await this.handleAccessPatchRules(session, rawParams as AccessPatchRulesParams);
+      case "access.listApprovals":
+        return this.handleAccessListApprovals(session, (rawParams ?? {}) as AccessListApprovalsParams);
       default:
         throw new AepError(
           AEP_ERROR_CODES.METHOD_NOT_FOUND,
@@ -1061,9 +1522,15 @@ export class AepServer {
     session: InternalSession,
     params: SessionInitializeParams,
     selectedVersion: string,
+    negotiatedProtocols: ProtocolMap,
     negotiatedCaps: CapabilitiesObject,
     resolvedSecurity: SecurityDescriptor,
-  ): { head: MetaMap; descriptor: SessionDescriptor; security: SecurityDescriptor } {
+  ): {
+    head: MetaMap;
+    protocols: ProtocolMap;
+    descriptor: SessionDescriptor;
+    security: SecurityDescriptor;
+  } {
     const policy = negotiatedCaps.sessions?.policy ?? "single-controller";
     const requestedRole = params.session?.role ?? "controller";
     if (requestedRole !== "controller" && requestedRole !== "observer") {
@@ -1093,9 +1560,15 @@ export class AepServer {
     }
 
     session.protocolVersion = selectedVersion;
+    session.protocols = negotiatedProtocols;
     session.capabilities = negotiatedCaps;
     session.policy = policy;
     session.role = assignedRole;
+    session.priorNodes = params.priorNodes ? structuredClone(params.priorNodes) : [];
+    session.downstreamExportEnabled = Boolean(params.downstreamExport?.enabled);
+    if (params.downstreamExport?.protocols) {
+      session.downstreamExportProtocols = structuredClone(params.downstreamExport.protocols);
+    }
     session.security = {
       ...resolvedSecurity,
       sessionAuthenticated: resolvedSecurity.mode !== "unauthenticated",
@@ -1122,7 +1595,12 @@ export class AepServer {
       ...(session.resumeToken !== undefined ? { resumeToken: session.resumeToken } : {}),
     };
 
-    return { head, descriptor, security: session.security };
+    return {
+      head,
+      protocols: structuredClone(session.protocols),
+      descriptor,
+      security: session.security,
+    };
   }
 
   private async handleSessionInitialize(
@@ -1148,6 +1626,13 @@ export class AepServer {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_PARAMS,
         "session.initialize requires clientInfo and a non-empty supportedVersions array",
+      );
+    }
+
+    if (params.priorNodes?.some((h) => h.hopId === this.originId || h.providerId === this.originId)) {
+      throw new AepError(
+        AEP_ERROR_CODES.MOUNT_CYCLE,
+        `Cyclic priorNodes detected for origin "${this.originId}"`,
       );
     }
 
@@ -1192,6 +1677,7 @@ export class AepServer {
       );
     }
 
+    const negotiatedProtocols = negotiateProtocols(this.serverProtocols, params.protocols);
     const rawNegotiatedCaps = negotiateCapabilities(this.serverCapabilities, params.capabilities);
     const negotiatedCaps = session.versionAdapter?.adaptCapabilities
       ? session.versionAdapter.adaptCapabilities(rawNegotiatedCaps)
@@ -1233,6 +1719,7 @@ export class AepServer {
       session.pendingAuth = {
         selectedVersion,
         requestedParams: params,
+        negotiatedProtocols,
         negotiatedCaps,
         challenge: issued.challenge,
         verify: issued.verify,
@@ -1240,6 +1727,7 @@ export class AepServer {
       return {
         protocolVersion: selectedVersion,
         serverInfo: { ...this.serverInfo },
+        protocols: negotiatedProtocols,
         authRequired: true,
         challenge: issued.challenge,
         security: {
@@ -1280,13 +1768,34 @@ export class AepServer {
           `Missing credentials for security.mode "${requestedSecurity.mode}"`,
         );
       }
-      resolvedSecurity = { ...requestedSecurity };
+      if (
+        hasProtocol(negotiatedProtocols, "aep-identity") &&
+        requestedSecurity.mode === "bearer" &&
+        typeof requestedSecurity.token === "string" &&
+        (requestedSecurity["tokenType"] === "aep-id+jwt" ||
+          requestedSecurity["tokenType"] === "aep-id+cwt" ||
+          isDelegationTokenCandidate(requestedSecurity.token))
+      ) {
+        const verified = this.identityManager.authenticateDelegationToken(
+          session.sessionId,
+          requestedSecurity.token,
+          Boolean(requestedSecurity["channelBound"]),
+        );
+        resolvedSecurity = {
+          ...requestedSecurity,
+          principal: verified.principal,
+          ...(verified.principal.keyId ? { keyId: verified.principal.keyId } : {}),
+        };
+      } else {
+        resolvedSecurity = { ...requestedSecurity };
+      }
     }
 
-    const { head, descriptor, security } = this.finalizeAuthenticatedSession(
+    const { head, protocols, descriptor, security } = this.finalizeAuthenticatedSession(
       session,
       params,
       selectedVersion,
+      negotiatedProtocols,
       negotiatedCaps,
       resolvedSecurity,
     );
@@ -1294,6 +1803,7 @@ export class AepServer {
     return {
       protocolVersion: selectedVersion,
       serverInfo: { ...this.serverInfo },
+      protocols,
       head,
       session: descriptor,
       security,
@@ -1334,6 +1844,7 @@ export class AepServer {
         session,
         pending.requestedParams,
         pending.selectedVersion,
+        pending.negotiatedProtocols,
         pending.negotiatedCaps,
         verified,
       );
@@ -1378,14 +1889,36 @@ export class AepServer {
       if (params.mode === "api-key" && !params.apiKey) {
         throw new AepError(AEP_ERROR_CODES.AUTHENTICATION_FAILED, "Missing apiKey");
       }
-      updatedSecurity = {
-        ...session.security,
-        mode: params.mode,
-        ...(params.token !== undefined ? { token: params.token } : {}),
-        ...(params.apiKey !== undefined ? { apiKey: params.apiKey } : {}),
-        expiresAt: undefined,
-        sessionAuthenticated: true,
-      };
+      if (
+        hasProtocol(session.protocols, "aep-identity") &&
+        params.mode === "bearer" &&
+        typeof params.token === "string" &&
+        isDelegationTokenCandidate(params.token)
+      ) {
+        const verified = this.identityManager.authenticateDelegationToken(
+          session.sessionId,
+          params.token,
+          Boolean(session.security["channelBound"]),
+        );
+        updatedSecurity = {
+          ...session.security,
+          mode: params.mode,
+          token: params.token,
+          principal: verified.principal,
+          ...(verified.principal.keyId ? { keyId: verified.principal.keyId } : {}),
+          expiresAt: undefined,
+          sessionAuthenticated: true,
+        };
+      } else {
+        updatedSecurity = {
+          ...session.security,
+          mode: params.mode,
+          ...(params.token !== undefined ? { token: params.token } : {}),
+          ...(params.apiKey !== undefined ? { apiKey: params.apiKey } : {}),
+          expiresAt: undefined,
+          sessionAuthenticated: true,
+        };
+      }
     }
 
     session.security = {
@@ -1693,6 +2226,7 @@ export class AepServer {
       ...(session.security.principal?.id !== undefined
         ? { principalId: session.security.principal.id }
         : {}),
+      ...(session.priorNodes.length > 0 ? { priorNodes: session.priorNodes } : {}),
       grantId: grant.grantId,
       ...(grant.challengeId !== undefined ? { challengeId: grant.challengeId } : {}),
       targetPath: grant.targetPath,
@@ -1709,6 +2243,7 @@ export class AepServer {
     treeStore: TreeStore,
     targetPath: Path,
     methodDeclElevation?: ElevationSpec,
+    pepElevation?: ElevationSpec,
   ): ElevationSpec | undefined {
     const segments = parsePath(targetPath);
     let maxLevel: ElevationLevel = "none";
@@ -1716,37 +2251,29 @@ export class AepServer {
     let allowedFactors: AllowedFactor[] | undefined;
     let requireReason = false;
 
+    const applySpec = (spec: ElevationSpec | undefined) => {
+      if (!spec || typeof spec !== "object") return;
+      if (ELEVATION_RANK[spec.level] >= ELEVATION_RANK[maxLevel]) {
+        maxLevel = spec.level;
+        if (spec.allowedFactors) {
+          allowedFactors = [...spec.allowedFactors];
+        }
+      }
+      if (spec.scopes) {
+        for (const s of spec.scopes) scopes.add(s);
+      }
+      if (spec.requireReason) requireReason = true;
+    };
+
     let current = "";
     for (const seg of segments) {
       current = `${current}/${seg}`;
       const node = treeStore.findNodeInternal(current);
-      const spec = node?.properties?.["elevation"] as ElevationSpec | undefined;
-      if (spec && typeof spec === "object") {
-        if (ELEVATION_RANK[spec.level] > ELEVATION_RANK[maxLevel]) {
-          maxLevel = spec.level;
-          if (spec.allowedFactors) {
-            allowedFactors = [...spec.allowedFactors];
-          }
-        }
-        if (spec.scopes) {
-          for (const s of spec.scopes) scopes.add(s);
-        }
-        if (spec.requireReason) requireReason = true;
-      }
+      applySpec(node?.properties?.["elevation"] as ElevationSpec | undefined);
     }
 
-    if (methodDeclElevation) {
-      if (ELEVATION_RANK[methodDeclElevation.level] >= ELEVATION_RANK[maxLevel]) {
-        maxLevel = methodDeclElevation.level;
-        if (methodDeclElevation.allowedFactors) {
-          allowedFactors = [...methodDeclElevation.allowedFactors];
-        }
-      }
-      if (methodDeclElevation.scopes) {
-        for (const s of methodDeclElevation.scopes) scopes.add(s);
-      }
-      if (methodDeclElevation.requireReason) requireReason = true;
-    }
+    applySpec(methodDeclElevation);
+    applySpec(pepElevation);
 
     if (maxLevel === "none") {
       return undefined;
@@ -1927,8 +2454,22 @@ export class AepServer {
       });
       status = evaluated.status;
       customExpiresAt = evaluated.expiresAt;
-    } else if (params.factor.type === "human-approval" && !params.factor.proof) {
-      status = "pending";
+    } else if (
+      (params.factor.type === "human-approval" || params.factor.type === "external-hook") &&
+      !params.factor.proof
+    ) {
+      if (params.factor.waitForApproval && this.approvalOptions?.enabled !== false) {
+        const res = await this.requestApproval(session.sessionId, {
+          ...(params.challengeId !== undefined ? { challengeId: params.challengeId } : {}),
+          targetPath,
+          operation: challenge?.operation ?? "session.elevate",
+          reason: params.reason,
+          riskLevel: params.level === "admin" ? "critical" : params.level === "elevated" ? "high" : "medium",
+        });
+        status = res.decision === "approved" ? "granted" : "denied";
+      } else {
+        status = "pending";
+      }
     }
 
     if (status === "denied") {
@@ -2065,6 +2606,9 @@ export class AepServer {
   ): Promise<{ head?: MetaMap; node: unknown }> {
     const path = params.path ?? "/";
     parsePath(path);
+    const pepElev = await this.enforcePep(session, path, "tree.get", "read");
+    this.assertElevationAuthorized(session, path, "tree.get", pepElev);
+
     const includeHead = params.includeHead ?? true;
     const node =
       session.treeStore === this.treeStore
@@ -2084,13 +2628,208 @@ export class AepServer {
         "tree.query is disabled in the negotiated capabilities",
       );
     }
+    const rootPath = params.rootPath ?? "/";
+    parsePath(rootPath);
+    const pepElev = await this.enforcePep(session, rootPath, "tree.query", "read");
+    this.assertElevationAuthorized(session, rootPath, "tree.query", pepElev);
+
     if (session.treeStore === this.treeStore && this.mountManager.hasMounts()) {
       return await this.mountManager.queryTree(params);
     }
-    const rootPath = params.rootPath ?? "/";
     const target = session.treeStore.getTree(rootPath);
-    const allMatches = querySubtree(target, rootPath, params);
+    const allMatches = querySubtree(target, rootPath, params, session.protocols);
     return paginateMatches(allMatches, params.cursor, params.limit);
+  }
+
+  private async handleTreeMount(
+    session: InternalSession,
+    params: TreeMountParams,
+  ): Promise<TreeMountResult> {
+    if (!hasProtocol(session.protocols, "aep-mesh")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'tree.mount requires "aep-mesh"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-mesh", "dynamicMount") || this.dynamicMountsOptions.enabled === false) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+        "Dynamic mounting is disabled",
+      );
+    }
+    const mode = params.mode ?? "pull";
+    if (mode === "push") {
+      if (
+        !hasProtocolFeature(session.protocols, "aep-mesh", "pushMount") ||
+        this.dynamicMountsOptions.allowPushMounts === false
+      ) {
+        throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, "Push mounts are disabled");
+      }
+    }
+    if (session.role === "observer") {
+      throw new AepError(AEP_ERROR_CODES.READ_ONLY_SESSION, "Observer session cannot call tree.mount");
+    }
+    if (!params || !isValidPath(params.anchorPath) || params.anchorPath === "/") {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PATH, "tree.mount requires valid non-root anchorPath");
+    }
+    if (
+      this.dynamicMountsOptions.allowedAnchors &&
+      !this.dynamicMountsOptions.allowedAnchors.some((a) => isPathWithin(params.anchorPath, a))
+    ) {
+      throw new AepError(
+        AEP_ERROR_CODES.ACCESS_DENIED,
+        `anchorPath "${params.anchorPath}" is outside dynamicMounts.allowedAnchors`,
+      );
+    }
+    if (
+      this.dynamicMountsOptions.maxMounts !== undefined &&
+      this.mountManager.getMountCount() >= this.dynamicMountsOptions.maxMounts
+    ) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "Maximum dynamic mount limit reached");
+    }
+
+    const pepElev = await this.enforcePep(session, params.anchorPath, "tree.mount", "write");
+    this.assertElevationAuthorized(session, params.anchorPath, "tree.mount", pepElev);
+
+    let mountClient: AepClient;
+    if (mode === "push") {
+      if (params.body) {
+        const inlineSrv = new AepServer({
+          body: params.body,
+          head: params.head,
+          protocols: session.protocols,
+          capabilities: session.capabilities,
+          treeType: params.treeType,
+        });
+        this.inlineMountServers.push(inlineSrv);
+        const [clientT, serverT] = createMemoryTransportPair();
+        inlineSrv.accept(serverT);
+        const { AepClient: ClientCtor } = await import("../client/client.js");
+        mountClient = await ClientCtor.connect(clientT, { protocols: session.protocols });
+      } else if (this.connectionResolver && params.connection) {
+        mountClient = await this.connectionResolver(params.connection, params, this.toSessionContext(session));
+      } else {
+        throw new AepError(
+          AEP_ERROR_CODES.INVALID_PARAMS,
+          'Push mount requires inline "body" or connectionResolver',
+        );
+      }
+    } else {
+      if (!this.connectionResolver || !params.connection) {
+        throw new AepError(
+          AEP_ERROR_CODES.INVALID_PARAMS,
+          "Pull mount requires connection and server connectionResolver",
+        );
+      }
+      mountClient = await this.connectionResolver(params.connection, params, this.toSessionContext(session));
+    }
+
+    const mounted = await this.mountManager.mount({
+      mountId: params.mountId,
+      mode,
+      anchorPath: params.anchorPath,
+      sourcePath: params.remotePath,
+      client: mountClient,
+      treeType: params.treeType,
+      replace: params.replace,
+      lazy: params.lazy,
+      timeoutMs: params.timeoutMs,
+      allowElevation: params.allowElevation,
+      priorNodes: session.priorNodes,
+      ...(params.nodeKind ? { anchorNode: { kind: params.nodeKind } } : {}),
+    });
+
+    return {
+      mountId: mounted.mountId,
+      anchorPath: mounted.anchorPath,
+      status: "mounted",
+      protocols: mounted.protocols,
+    };
+  }
+
+  private async handleTreeUnmount(session: InternalSession, params: TreeUnmountParams) {
+    if (!hasProtocol(session.protocols, "aep-mesh")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'tree.unmount requires "aep-mesh"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-mesh", "dynamicMount")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, "Dynamic mounting is disabled");
+    }
+    if (session.role === "observer") {
+      throw new AepError(AEP_ERROR_CODES.READ_ONLY_SESSION, "Observer session cannot call tree.unmount");
+    }
+    const targetPath = params.anchorPath ?? "/";
+    const pepElev = await this.enforcePep(session, targetPath, "tree.unmount", "write");
+    this.assertElevationAuthorized(session, targetPath, "tree.unmount", pepElev);
+    return await this.mountManager.unmount(params);
+  }
+
+  private async handleTreeListMounts(session: InternalSession, params: TreeListMountsParams) {
+    if (!hasProtocol(session.protocols, "aep-mesh")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'tree.listMounts requires "aep-mesh"');
+    }
+    return this.mountManager.listMounts(params);
+  }
+
+  private async handleTreeSiblings(session: InternalSession, params: TreeSiblingsParams) {
+    if (!hasProtocol(session.protocols, "aep-mesh")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'tree.siblings requires "aep-mesh"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-mesh", "siblings")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "siblings" is disabled');
+    }
+    const result = this.mountManager.getSiblings(params);
+    if (!this.accessControl.isEnforcing()) {
+      return result;
+    }
+    const visible = [];
+    for (const sib of result.siblings) {
+      const check = await this.accessControl.resolve({
+        principal: session.security.principal,
+        sessionRole: session.role,
+        priorNodes: session.priorNodes,
+        targetPath: sib.anchorPath,
+        operation: "tree.get",
+        sideEffects: "read",
+      });
+      if (check.effect !== "deny") {
+        visible.push(sib);
+      }
+    }
+    return { siblings: visible };
+  }
+
+  private async handlePeerConnect(
+    session: InternalSession,
+    params: PeerConnectParams,
+  ): Promise<PeerConnectResult> {
+    if (!hasProtocol(session.protocols, "aep-mesh")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'peer.connect requires "aep-mesh"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-mesh", "brokeredPeer")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "brokeredPeer" is disabled');
+    }
+    if (!params || typeof params.targetSiblingId !== "string") {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "peer.connect requires targetSiblingId");
+    }
+    const targetMount = this.mountManager.findMountByIdOrSibling(params.targetSiblingId);
+    if (!targetMount) {
+      throw new AepError(
+        AEP_ERROR_CODES.SIBLING_NOT_FOUND,
+        `Sibling "${params.targetSiblingId}" not found`,
+      );
+    }
+    const pepElev = await this.enforcePep(session, targetMount.anchorPath, "peer.connect", "write");
+    this.assertElevationAuthorized(session, targetMount.anchorPath, "peer.connect", pepElev);
+
+    if (this.peerBroker) {
+      return await this.peerBroker(params, this.toSessionContext(session));
+    }
+
+    const ttlMs = params.ttlMs ?? 60_000;
+    return {
+      peerSessionId: `peer-${randomUUID()}`,
+      transport: "quic",
+      uri: `quic://peer-${params.targetSiblingId}.aep.local:7443`,
+      peerToken: `pt-${randomUUID()}`,
+      expiresAt: new Date(Date.now() + ttlMs).toISOString(),
+    };
   }
 
   private async handleNodeGet(session: InternalSession, params: NodeGetParams) {
@@ -2104,18 +2843,21 @@ export class AepServer {
     if (params.path && session.treeStore === this.treeStore) {
       const mount = this.mountManager.findMountForPath(params.path);
       if (mount) {
+        const pepElev = await this.enforcePep(session, params.path, "node.get", "read", undefined, params.grantId);
+        this.assertElevationAuthorized(session, params.path, "node.get", pepElev, params.grantId);
         const node = await this.mountManager.getNode(params.path, params.maxDepth);
         return { path: params.path, resolvedPath: params.path, node };
       }
     }
 
-    const { path: resolvedPath } = this.resolveTargetPath(
+    const { path: resolvedPath, node: foundNode } = this.resolveTargetPath(
       session.treeStore,
       params.path,
       params.uid,
       params.followMoves,
     );
-    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath);
+    const pepElev = await this.enforcePep(session, resolvedPath, "node.get", "read", foundNode, params.grantId);
+    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath, undefined, pepElev);
     this.assertElevationAuthorized(session, resolvedPath, "node.get", elevSpec, params.grantId);
     const node = session.treeStore.getNode(resolvedPath, params.maxDepth);
     return {
@@ -2147,6 +2889,8 @@ export class AepServer {
       if (session.treeStore === this.treeStore) {
         const mount = this.mountManager.findMountForPath(params.path);
         if (mount) {
+          const pepElev = await this.enforcePep(session, params.path, "node.loadChildren", "read", undefined, params.grantId);
+          this.assertElevationAuthorized(session, params.path, "node.loadChildren", pepElev, params.grantId);
           return await this.mountManager.loadChildren(mount, { ...params, path: params.path });
         }
       }
@@ -2165,7 +2909,8 @@ export class AepServer {
       );
     }
 
-    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath);
+    const pepElev = await this.enforcePep(session, resolvedPath, "node.loadChildren", "read", node, params.grantId);
+    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath, undefined, pepElev);
     this.assertElevationAuthorized(
       session,
       resolvedPath,
@@ -2196,6 +2941,7 @@ export class AepServer {
           cloned,
           session.capabilities,
           `${resolvedPath}/${cloned.id}`,
+          session.protocols,
         );
         return cloned;
       });
@@ -2273,6 +3019,21 @@ export class AepServer {
       parsePath(params.path);
       const mount = this.mountManager.findMountForPath(params.path);
       if (mount) {
+        const pepElev = await this.enforcePep(
+          session,
+          params.path,
+          params.method,
+          "write",
+          undefined,
+          params.grantId,
+        );
+        this.assertElevationAuthorized(
+          session,
+          params.path,
+          `node.invoke:${params.method}`,
+          pepElev,
+          params.grantId,
+        );
         this.assertLeaseAllowsWrite(session, params.path, params.leaseId);
         const localKey = `${params.path}::${params.method}`;
         const isRootMountAnchor = params.path === mount.anchorPath && mount.sourcePath === "/";
@@ -2300,11 +3061,24 @@ export class AepServer {
       params.followMoves,
     );
 
+    if (
+      node.kind === "interface" &&
+      node.type === "term/session" &&
+      node.state?.status === "exited" &&
+      (params.method === "exec" || params.method === "sendInput")
+    ) {
+      throw new AepError(
+        AEP_ERROR_CODES.TERMINAL_EXITED,
+        `Terminal session "${resolvedPath}" has exited`,
+      );
+    }
+
     const decl = node.methods?.find((m) => m.name === params.method);
-    const sideEffects = decl?.sideEffects ?? "write";
+    const scriptedMethod = this.scriptRuntime.getMethod(resolvedPath, params.method, session.sessionId);
+    const sideEffects: SideEffect = decl?.sideEffects ?? scriptedMethod?.sideEffects ?? "write";
     const specificHandler = this.methodHandlers.get(`${resolvedPath}::${params.method}`);
 
-    if (!decl && !specificHandler && !this.fallbackInvokeHandler) {
+    if (!decl && !specificHandler && !scriptedMethod && !this.fallbackInvokeHandler) {
       throw new AepError(
         AEP_ERROR_CODES.METHOD_NOT_FOUND,
         `Method "${params.method}" not found on node "${resolvedPath}"`,
@@ -2317,6 +3091,15 @@ export class AepServer {
         `Observer session cannot invoke write method "${params.method}" on "${resolvedPath}"`,
       );
     }
+
+    const pepElev = await this.enforcePep(
+      session,
+      resolvedPath,
+      params.method,
+      sideEffects,
+      node,
+      params.grantId,
+    );
 
     if (sideEffects === "write") {
       this.assertLeaseAllowsWrite(session, resolvedPath, params.leaseId);
@@ -2338,7 +3121,12 @@ export class AepServer {
       );
     }
 
-    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath, decl?.elevation);
+    const elevSpec = this.computeRequiredElevation(
+      session.treeStore,
+      resolvedPath,
+      decl?.elevation,
+      pepElev,
+    );
     this.assertElevationAuthorized(
       session,
       resolvedPath,
@@ -2346,6 +3134,28 @@ export class AepServer {
       elevSpec,
       params.grantId,
     );
+
+    if (scriptedMethod && !specificHandler) {
+      const scriptRes = await this.scriptRuntime.exec(
+        {
+          engine: scriptedMethod.engine,
+          code: scriptedMethod.code,
+          input: (params.params ?? null) as AepValue,
+          capabilities: scriptedMethod.capabilities,
+          limits: scriptedMethod.limits,
+          grantId: params.grantId,
+        },
+        this.buildScriptHostAbi(session, params.grantId),
+      );
+      const updatedNode = session.treeStore.findNodeInternal(resolvedPath);
+      return {
+        path: params.path ?? resolvedPath,
+        ...(params.uid !== undefined || resolvedPath !== params.path ? { resolvedPath } : {}),
+        method: params.method,
+        ...(updatedNode?.revision !== undefined ? { revision: updatedNode.revision } : {}),
+        result: scriptRes.output,
+      };
+    }
 
     const handler = specificHandler ?? this.fallbackInvokeHandler;
     if (!handler) {
@@ -2418,38 +3228,111 @@ export class AepServer {
   }
 
   private async handleDataGetBinary(session: InternalSession, params: GetBinaryParams) {
-    if (!session.capabilities.dataPlane.binaryReferences) {
+    if (!params || (!params.refId && !params.path && !params.uid)) {
       throw new AepError(
-        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        "binaryReferences capability is disabled for this session",
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "data.getBinary requires refId, path, or uid",
       );
     }
-    if (!params || typeof params.refId !== "string" || params.refId.length === 0) {
-      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "data.getBinary requires refId");
-    }
-    if (session.treeStore === this.treeStore && this.mountManager.canHandleBinaryRef(params.refId)) {
+    const targetPath = params.path ?? "/";
+    const pepElev = await this.enforcePep(session, targetPath, "data.getBinary", "read", undefined, params.grantId);
+    this.assertElevationAuthorized(session, targetPath, "data.getBinary", pepElev, params.grantId);
+
+    if (
+      session.treeStore === this.treeStore &&
+      ((params.refId && this.mountManager.canHandleBinaryRef(params.refId)) ||
+        (params.path && this.mountManager.findMountForPath(params.path)))
+    ) {
       return await this.mountManager.getBinary(params);
     }
     return await session.dataPlane.getBinary(params, this.toSessionContext(session));
+  }
+
+  private async handleDataPutBinary(session: InternalSession, params: PutBinaryParams) {
+    if (!params || typeof params.path !== "string") {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "data.putBinary requires path");
+    }
+    const pepElev = await this.enforcePep(session, params.path, "data.putBinary", "write", undefined, params.grantId);
+    this.assertElevationAuthorized(session, params.path, "data.putBinary", pepElev, params.grantId);
+    this.assertLeaseAllowsWrite(session, params.path);
+
+    if (session.treeStore === this.treeStore) {
+      const mount = this.mountManager.findMountForPath(params.path);
+      if (mount) {
+        return await this.mountManager.putBinary(mount, params);
+      }
+    }
+
+    const isIsolated = session.treeStore !== this.treeStore;
+    return await session.dataPlane.putBinary(params, this.toSessionContext(session), {
+      onNodeAdded: async (parentPath, added) => {
+        if (isIsolated) {
+          await this.sendNotification(session, "node.added", { parentPath, node: cloneNode(added) });
+        } else {
+          await this.broadcastNotification("node.added", { parentPath, node: cloneNode(added) });
+        }
+      },
+      onNodeUpdated: async (path, updated) => {
+        if (isIsolated) {
+          await this.sendNotification(session, "node.updated", { path, node: cloneNode(updated) });
+        } else {
+          await this.broadcastNotification("node.updated", { path, node: cloneNode(updated) });
+        }
+      },
+    });
   }
 
   private async handleDataRender(
     session: InternalSession,
     params: DataRenderParams,
   ): Promise<DataRenderResult> {
-    if (!params || (typeof params.path !== "string" && typeof params.uid !== "string") || typeof params.mode !== "string") {
+    if (!params || (typeof params.path !== "string" && typeof params.uid !== "string")) {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_PARAMS,
-        "data.render requires (path or uid) and mode",
+        "data.render requires path or uid",
       );
     }
-    const serverModes = session.capabilities.rendering?.serverModes ?? [];
-    if (!serverModes.includes(params.mode)) {
+    const hasUi = hasProtocol(session.protocols, "aep-ui");
+    const hasRender = hasProtocol(session.protocols, "aep-render");
+    const allowedFidelities = session.capabilities.rendering?.fidelities ?? [];
+    if (!hasUi && !hasRender && allowedFidelities.length === 0) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL,
+        'data.render requires "aep-ui" or "aep-render" sub-protocol',
+      );
+    }
+
+    const settings = params.settings;
+    validateRenderSettings(settings);
+    const fidelity: RenderFidelity = settings?.fidelity ?? "minimal";
+    const featureMap: Record<RenderFidelity, string> = {
+      minimal: "renderMinimal",
+      express: "renderExpress",
+      full: "renderFull",
+    };
+
+    if (hasUi && !hasProtocolFeature(session.protocols, "aep-ui", featureMap[fidelity])) {
       throw new AepError(
         AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        `Render mode "${params.mode}" is outside negotiated rendering.serverModes`,
+        `Render fidelity "${fidelity}" is outside negotiated aep-ui features`,
       );
     }
+    if (allowedFidelities.length > 0 && !allowedFidelities.includes(fidelity)) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+        `Render fidelity "${fidelity}" is outside negotiated capabilities.rendering.fidelities`,
+      );
+    }
+    if (settings?.crop && hasUi && !hasProtocolFeature(session.protocols, "aep-ui", "crop")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "crop" is disabled in aep-ui');
+    }
+    if (settings?.resize && hasUi && !hasProtocolFeature(session.protocols, "aep-ui", "resize")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "resize" is disabled in aep-ui');
+    }
+    if (settings?.quality !== undefined && hasUi && !hasProtocolFeature(session.protocols, "aep-ui", "quality")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "quality" is disabled in aep-ui');
+    }
+
     if (params.path === "/") {
       throw new AepError(AEP_ERROR_CODES.INVALID_PATH, 'data.render cannot target root "/"');
     }
@@ -2458,6 +3341,8 @@ export class AepServer {
       parsePath(params.path);
       const mount = this.mountManager.findMountForPath(params.path);
       if (mount) {
+        const pepElev = await this.enforcePep(session, params.path, "data.render", "read", undefined, params.grantId);
+        this.assertElevationAuthorized(session, params.path, "data.render", pepElev, params.grantId);
         return await this.mountManager.renderMounted(mount, params.path, params);
       }
     }
@@ -2469,19 +3354,16 @@ export class AepServer {
       params.followMoves,
     );
 
-    if (
-      node.kind === "ou" ||
-      node.kind === "api" ||
-      node.kind === "endpoint" ||
-      node.kind === "channel"
-    ) {
+    const universalViews = hasProtocolFeature(session.protocols, "aep-render", "universalViews");
+    if (!isRenderableNode(node, universalViews)) {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_PARAMS,
         `data.render cannot target non-visual node kind "${node.kind}" at "${resolvedPath}"`,
       );
     }
 
-    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath);
+    const pepElev = await this.enforcePep(session, resolvedPath, "data.render", "read", node, params.grantId);
+    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath, undefined, pepElev);
     this.assertElevationAuthorized(session, resolvedPath, "data.render", elevSpec, params.grantId);
 
     const handler = this.renderHandlers.get(resolvedPath) ?? this.fallbackRenderHandler;
@@ -2490,24 +3372,27 @@ export class AepServer {
         {
           path: resolvedPath,
           node: cloneNode(node),
-          mode: params.mode,
-          params: params.params,
+          fidelity,
+          settings,
         },
         this.toSessionContext(session),
       );
       return {
         path: params.path ?? resolvedPath,
         resolvedPath,
-        mode: params.mode,
+        fidelity,
         mediaType: rendered.mediaType,
+        ...(rendered.dimensions !== undefined ? { dimensions: rendered.dimensions } : {}),
         ...(rendered.reference !== undefined ? { reference: rendered.reference } : {}),
         data: rendered.data,
         ...(rendered.pathMap !== undefined ? { pathMap: rendered.pathMap } : {}),
       };
     }
 
-    if (params.mode === "renderMinimal") {
-      const synthesized = synthesizeRenderMinimal(node, resolvedPath, params.params);
+    if (fidelity === "minimal") {
+      const synthesized = synthesizeRenderMinimal(node, resolvedPath, settings, {
+        universalViews,
+      });
       return {
         ...synthesized,
         path: params.path ?? resolvedPath,
@@ -2517,24 +3402,46 @@ export class AepServer {
 
     throw new AepError(
       AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-      `No server renderer registered for mode "${params.mode}" at "${resolvedPath}"`,
+      `No server renderer registered for fidelity "${fidelity}" at "${resolvedPath}"`,
     );
   }
 
+  private async handleRenderHitTest(session: InternalSession, params: RenderHitTestParams) {
+    if (!hasProtocol(session.protocols, "aep-render")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'render.hitTest requires "aep-render"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-render", "hitTesting")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "hitTesting" is disabled');
+    }
+    if (!params || typeof params.x !== "number" || typeof params.y !== "number") {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "render.hitTest requires numeric x and y");
+    }
+    const targetPath = params.path ?? "/";
+    if (targetPath === "/") {
+      const tree = session.treeStore.getTree("/");
+      if (tree.kind === "body" && tree.children.length > 0) {
+        const first = tree.children[0]!;
+        const hit = hitTestLayout(first, `/${first.id}`, params.x, params.y, params.coordSpace);
+        if (hit) return hit;
+      }
+      throw new AepError(AEP_ERROR_CODES.NODE_NOT_FOUND, "No rendered node at coordinate");
+    }
+    const node = session.treeStore.getNode(targetPath);
+    const hit = hitTestLayout(node, targetPath, params.x, params.y, params.coordSpace);
+    if (!hit) {
+      throw new AepError(AEP_ERROR_CODES.NODE_NOT_FOUND, "No rendered node at coordinate");
+    }
+    return hit;
+  }
+
   private async handleChannelOpen(session: InternalSession, params: ChannelOpenParams) {
+    if (!hasProtocol(session.protocols, "aep-stream")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'channel.open requires "aep-stream"');
+    }
     if (!params || (params.path === undefined && params.refId === undefined && params.uid === undefined)) {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_PARAMS,
         "channel.open requires at least one of path, uid, or refId",
-      );
-    }
-    if (
-      !session.capabilities.nodeKinds.includes("channel") ||
-      !session.capabilities.dataPlane.streamReferences
-    ) {
-      throw new AepError(
-        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        "Channel streams are disabled in the negotiated capabilities",
       );
     }
     if (session.treeStore === this.treeStore) {
@@ -2558,16 +3465,47 @@ export class AepServer {
       params.uid,
       params.followMoves,
     );
+    const pepElev = await this.enforcePep(
+      session,
+      resolvedPath,
+      "channel.open",
+      channel.direction === "sense" ? "read" : "write",
+      channel,
+      params.grantId,
+    );
     if (channel.direction === "act") {
       this.assertLeaseAllowsWrite(session, resolvedPath, params.leaseId);
     }
-    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath);
+    const elevSpec = this.computeRequiredElevation(session.treeStore, resolvedPath, undefined, pepElev);
     this.assertElevationAuthorized(session, resolvedPath, "channel.open", elevSpec, params.grantId);
 
     return await session.dataPlane.openChannel(
       params,
       this.toSessionContext(session),
       (method, payload) => this.sendNotification(session, method, payload),
+    );
+  }
+
+  private async handleChannelConfigure(session: InternalSession, params: ChannelConfigureParams) {
+    if (
+      session.treeStore === this.treeStore &&
+      params.path &&
+      this.mountManager.findMountForPath(params.path)
+    ) {
+      const mount = this.mountManager.findMountForPath(params.path)!;
+      return await this.mountManager.configureChannel(mount, params);
+    }
+    const isIsolated = session.treeStore !== this.treeStore;
+    return await session.dataPlane.configureChannel(
+      params,
+      this.toSessionContext(session),
+      async (path, updated) => {
+        if (isIsolated) {
+          await this.sendNotification(session, "node.updated", { path, node: cloneNode(updated) });
+        } else {
+          await this.broadcastNotification("node.updated", { path, node: cloneNode(updated) });
+        }
+      },
     );
   }
 
@@ -2606,12 +3544,6 @@ export class AepServer {
   }
 
   private async handleChannelSample(session: InternalSession, params: ChannelSampleParams) {
-    if (!session.capabilities.dataPlane.sample) {
-      throw new AepError(
-        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        "channel.sample capability is disabled for this session",
-      );
-    }
     if (!params || (params.path === undefined && params.refId === undefined && params.uid === undefined)) {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_PARAMS,
@@ -2640,6 +3572,239 @@ export class AepServer {
     return await session.dataPlane.closeChannel(params.subscriptionId, session.sessionId);
   }
 
+  private buildScriptHostAbi(session: InternalSession, grantId?: string): ScriptHostAbi {
+    return {
+      get: async (path) => await this.handleNodeGet(session, { path, grantId }),
+      query: async (q) => await this.handleTreeQuery(session, q),
+      invoke: async (path, method, params) =>
+        await this.handleNodeInvoke(session, { path, method, params, grantId }),
+      getBinary: async (refOrPath, opts) => {
+        const params: GetBinaryParams = refOrPath.startsWith("/")
+          ? { path: refOrPath, grantId, params: opts as GetBinaryParams["params"] }
+          : { refId: refOrPath, grantId, params: opts as GetBinaryParams["params"] };
+        return await this.handleDataGetBinary(session, params);
+      },
+      putBinary: async (path, bytes, opts) =>
+        await this.handleDataPutBinary(session, {
+          path,
+          data: bytes,
+          mediaType: (typeof opts?.["mediaType"] === "string" ? opts["mediaType"] : "application/octet-stream"),
+          overwrite: opts?.["overwrite"] as boolean | undefined,
+          grantId,
+        }),
+      render: async (path, settings) =>
+        await this.handleDataRender(session, { path, settings, grantId }),
+      channelOpen: async (path) => await this.handleChannelOpen(session, { path, grantId }),
+      channelSample: async (path, offset, unit) =>
+        await this.handleChannelSample(session, { path, offset, unit: unit as ChannelSampleParams["unit"], grantId }),
+      channelSend: async (subscriptionId, payload) => {
+        if (payload instanceof Uint8Array) {
+          return await this.handleChannelSend(session, { subscriptionId, data: payload });
+        }
+        return await this.handleChannelSend(session, {
+          subscriptionId,
+          event: payload as unknown as NonNullable<ChannelSendParams["event"]>,
+        });
+      },
+    };
+  }
+
+  private async handleScriptExec(session: InternalSession, params: ScriptExecParams) {
+    if (!hasProtocol(session.protocols, "aep-script")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'script.exec requires "aep-script"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-script", "serverExec")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "serverExec" is disabled');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-script", params.engine)) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+        `Script engine "${params.engine}" is not enabled in aep-script`,
+      );
+    }
+    for (const allowedPath of params.capabilities?.allowedPaths ?? ["/"]) {
+      for (const se of params.capabilities?.allowedSideEffects ?? ["read"]) {
+        const pepElev = await this.enforcePep(session, allowedPath, "script.exec", se, undefined, params.grantId);
+        this.assertElevationAuthorized(session, allowedPath, "script.exec", pepElev, params.grantId);
+      }
+    }
+    return await this.scriptRuntime.exec(params, this.buildScriptHostAbi(session, params.grantId));
+  }
+
+  private async handleScriptDefineMethod(
+    session: InternalSession,
+    params: ScriptDefineMethodParams,
+  ) {
+    if (!hasProtocol(session.protocols, "aep-script")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'script.defineMethod requires "aep-script"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-script", "defineMethod")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "defineMethod" is disabled');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-script", params.engine)) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+        `Script engine "${params.engine}" is not enabled in aep-script`,
+      );
+    }
+    if (session.role === "observer") {
+      throw new AepError(AEP_ERROR_CODES.READ_ONLY_SESSION, "Observer cannot define script methods");
+    }
+    const pepElev = await this.enforcePep(session, params.targetPath, "script.defineMethod", "write");
+    this.assertElevationAuthorized(session, params.targetPath, "script.defineMethod", pepElev);
+
+    const targetNode = session.treeStore.findNodeInternal(params.targetPath);
+    if (!targetNode) {
+      throw new AepError(AEP_ERROR_CODES.NODE_NOT_FOUND, `Target node "${params.targetPath}" not found`);
+    }
+
+    const { result, methodDecl } = this.scriptRuntime.defineMethod(params, session.sessionId);
+    const updated = await this.updateNode(params.targetPath, (prev) => {
+      const methods = [...(prev.methods ?? []).filter((m) => m.name !== methodDecl.name), methodDecl];
+      return { ...prev, methods };
+    });
+
+    return {
+      ...result,
+      ...(updated.revision !== undefined ? { revision: updated.revision } : {}),
+    };
+  }
+
+  private async handleScriptRemoveMethod(
+    session: InternalSession,
+    params: ScriptRemoveMethodParams,
+  ) {
+    if (!hasProtocol(session.protocols, "aep-script")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'script.removeMethod requires "aep-script"');
+    }
+    if (session.role === "observer") {
+      throw new AepError(AEP_ERROR_CODES.READ_ONLY_SESSION, "Observer cannot remove script methods");
+    }
+    const removed = this.scriptRuntime.removeMethod(params);
+    if (removed.removed && session.treeStore.findNodeInternal(params.targetPath)) {
+      await this.updateNode(params.targetPath, (prev) => ({
+        ...prev,
+        methods: (prev.methods ?? []).filter((m) => m.name !== params.methodName),
+      }));
+    }
+    return removed;
+  }
+
+  private async handleScriptListMethods(
+    session: InternalSession,
+    params: ScriptListMethodsParams,
+  ) {
+    if (!hasProtocol(session.protocols, "aep-script")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'script.listMethods requires "aep-script"');
+    }
+    return this.scriptRuntime.listMethods(params, session.sessionId);
+  }
+
+  private handleIdentityWhoami(session: InternalSession) {
+    if (!hasProtocol(session.protocols, "aep-identity")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'identity.whoami requires "aep-identity"');
+    }
+    return this.identityManager.whoami(session.sessionId, session.security.principal);
+  }
+
+  private handleIdentityDelegate(session: InternalSession, params: IdentityDelegateParams) {
+    if (!hasProtocol(session.protocols, "aep-identity")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'identity.delegate requires "aep-identity"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-identity", "delegationChains")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "delegationChains" is disabled');
+    }
+    return this.identityManager.delegate(session.sessionId, params);
+  }
+
+  private async handleIdentityRevoke(session: InternalSession, params: IdentityRevokeParams) {
+    if (!hasProtocol(session.protocols, "aep-identity")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'identity.revoke requires "aep-identity"');
+    }
+    const res = this.identityManager.revoke(params);
+    await this.broadcastNotification("identity.revoked", {
+      delegationId: res.delegationId,
+      revokedAt: res.revokedAt,
+      ...(params.reason !== undefined ? { reason: params.reason } : {}),
+    });
+    return { revoked: true, delegationId: res.delegationId };
+  }
+
+  private async handleAccessCheck(session: InternalSession, params: AccessCheckParams) {
+    if (!hasProtocol(session.protocols, "aep-access")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'access.check requires "aep-access"');
+    }
+    return await this.accessControl.check(params, {
+      principal: session.security.principal,
+      sessionRole: session.role,
+      priorNodes: session.priorNodes,
+      lookupNodeMeta: (path) => {
+        const n = path === "/" ? undefined : session.treeStore.findNodeInternal(path);
+        return n ? { kind: n.kind, type: n.type, locality: n.locality } : undefined;
+      },
+    });
+  }
+
+  private async handleAccessResolve(session: InternalSession, params: AccessResolveParams) {
+    if (!hasProtocol(session.protocols, "aep-access")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'access.resolve requires "aep-access"');
+    }
+    return await this.accessControl.resolve(params);
+  }
+
+  private async handleAccessResolveBatch(
+    session: InternalSession,
+    params: AccessResolveBatchParams,
+  ) {
+    if (!hasProtocol(session.protocols, "aep-access")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'access.resolveBatch requires "aep-access"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-access", "batchCheck")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "batchCheck" is disabled');
+    }
+    return await this.accessControl.resolveBatch(params);
+  }
+
+  private handleAccessGetPolicy(session: InternalSession, params: AccessGetPolicyParams) {
+    if (!hasProtocol(session.protocols, "aep-access")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'access.getPolicy requires "aep-access"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-access", "policyAdmin")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "policyAdmin" is disabled');
+    }
+    this.assertElevationAuthorized(session, "/", "access.getPolicy", { level: "admin" }, params.grantId);
+    return this.accessControl.getPolicy(params);
+  }
+
+  private async handleAccessSetPolicy(session: InternalSession, params: AccessSetPolicyParams) {
+    if (!hasProtocol(session.protocols, "aep-access")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'access.setPolicy requires "aep-access"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-access", "policyAdmin")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "policyAdmin" is disabled');
+    }
+    this.assertElevationAuthorized(session, "/", "access.setPolicy", { level: "admin" }, params.grantId);
+    return await this.accessControl.setPolicy(params);
+  }
+
+  private async handleAccessPatchRules(session: InternalSession, params: AccessPatchRulesParams) {
+    if (!hasProtocol(session.protocols, "aep-access")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'access.patchRules requires "aep-access"');
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-access", "policyAdmin")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY, 'Feature "policyAdmin" is disabled');
+    }
+    this.assertElevationAuthorized(session, "/", "access.patchRules", { level: "admin" }, params.grantId);
+    return await this.accessControl.patchRules(params);
+  }
+
+  private handleAccessListApprovals(session: InternalSession, params: AccessListApprovalsParams) {
+    if (!hasProtocol(session.protocols, "aep-access")) {
+      throw new AepError(AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL, 'access.listApprovals requires "aep-access"');
+    }
+    return this.accessControl.listApprovals(params);
+  }
+
   private async cleanupSession(session: InternalSession, reason?: string): Promise<void> {
     if (session.closed) {
       return;
@@ -2649,6 +3814,14 @@ export class AepServer {
 
     if (this.activeControllerSessionId === session.sessionId) {
       this.activeControllerSessionId = null;
+    }
+
+    for (const [id, pending] of session.pendingOutboundRequests.entries()) {
+      session.pendingOutboundRequests.delete(id);
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+      }
+      pending.reject(new AepError(AEP_ERROR_CODES.MOUNT_UNAVAILABLE, "Session closed"));
     }
 
     for (const [leaseId, lease] of this.leases.entries()) {

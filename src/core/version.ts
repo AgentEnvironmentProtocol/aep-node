@@ -129,7 +129,7 @@ export function compareProtocolVersions(a: string, b: string): number {
 }
 
 /**
- * Checks SemVer compatibility per AEP Spec 06 §1.1:
+ * Checks SemVer compatibility per AEP Spec 05 §1.1:
  * - Identical normalized `major.minor.patch[-prerelease]` always matches.
  * - Pre-release versions (`prerelease.length > 0`) and `0.x` versions are isolated
  *   and never implicitly match across distinct identifiers.

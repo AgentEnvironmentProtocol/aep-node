@@ -10,7 +10,7 @@ function buildSharedBody(): BodyChild[] {
     {
       id: "robot",
       kind: "ou",
-      type: "robotics.body",
+      type: "robotics/body",
       methods: [
         { name: "robotics.estop", sideEffects: "write" },
         { name: "robotics.status", sideEffects: "read" },
@@ -19,7 +19,7 @@ function buildSharedBody(): BodyChild[] {
         {
           id: "left-eye",
           kind: "channel",
-          type: "robotics.camera",
+          type: "robotics/camera",
           mediaType: "video/h264",
           direction: "sense",
           deliveryMode: "stream",
@@ -56,7 +56,7 @@ function buildSharedBody(): BodyChild[] {
             {
               id: "label",
               kind: "view",
-              type: "text",
+              type: "view/text",
               properties: {
                 mediaType: "text/plain",
                 temporalMode: "dynamic",

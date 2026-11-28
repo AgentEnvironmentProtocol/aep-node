@@ -1,6 +1,6 @@
 import type { AepErrorObject } from "./errors.js";
 
-export const AEP_PROTOCOL_VERSION = "1.0.0-beta.0";
+export const AEP_PROTOCOL_VERSION = "0.2.0-beta.0";
 export const AEP_SUPPORTED_PROTOCOL_VERSIONS = [AEP_PROTOCOL_VERSION] as const;
 export const AEP_WEBSOCKET_SUBPROTOCOL = "aep.v1";
 
@@ -14,8 +14,11 @@ export interface UnsupportedVersionErrorData {
 
 export const HEAD_KEYS = {
   PROTOCOL_VERSION: "aep.protocolVersion",
+  TREE_TYPE: "aep.treeType",
   SERVER_INFO: "aep.serverInfo",
+  PROTOCOLS: "aep.protocols",
   CAPABILITIES: "aep.capabilities",
+  PRIOR_NODES: "aep.priorNodes",
   PROFILES: "aep.profiles",
   VOCABULARIES: "aep.vocabularies",
   SESSION: "aep.session",
@@ -27,6 +30,9 @@ export const HEAD_KEYS = {
 
 export const META_KEYS = {
   MOUNT: "aep.mount",
+  ORIGIN: "aep.origin",
+  SCRIPTED: "aep.scripted",
+  SCRIPT_ENGINE: "aep.scriptEngine",
 } as const;
 
 export const PROPERTY_KEYS = {
@@ -34,6 +40,11 @@ export const PROPERTY_KEYS = {
   LABEL: "label",
   DESCRIPTION: "description",
   ALT_TEXT: "altText",
+  TREE_TYPE: "treeType",
+  PROTOCOLS: "protocols",
+  ENGINE: "engine",
+  LAYOUT: "layout",
+  APPEARANCE: "appearance",
   BOUNDS: "bounds",
   CAPTURE: "capture",
   VERSION: "version",
@@ -59,6 +70,7 @@ export const STATE_KEYS = {
   VALUE: "value",
   BINARY_REF: "binaryRef",
   CHANNEL_REF: "channelRef",
+  VIEW: "view",
   FOCUSED: "focused",
   PRESSED: "pressed",
   VALID: "valid",
@@ -74,101 +86,257 @@ export const STATE_KEYS = {
   STATUS: "status",
 } as const;
 
-export const CORE_INTERFACE_TYPES = ["display", "window", "dialog", "page"] as const;
+export const CORE_OU_TYPES = [
+  "env/host",
+  "env/os",
+  "env/app",
+  "env/process",
+  "env/service",
+  "env/workspace",
+  "env/mount",
+  "term/mux",
+  "robotics/body",
+  "robotics/head",
+  "robotics/limb",
+] as const;
+export type CoreOuType = (typeof CORE_OU_TYPES)[number];
+
+export const CORE_INTERFACE_TYPES = [
+  "ui/display",
+  "ui/window",
+  "ui/dialog",
+  "ui/page",
+  "ui/tray",
+  "ui/hud",
+  "ui/iframe",
+  "term/session",
+] as const;
 export type CoreInterfaceType = (typeof CORE_INTERFACE_TYPES)[number];
 
 export const CORE_API_TYPES = [
-  "service",
-  "rest",
-  "rpc",
-  "graphql",
-  "webhook",
-  "toolset",
+  "api/service",
+  "api/rest",
+  "api/rpc",
+  "api/graphql",
+  "api/webhook",
+  "api/toolset",
+  "api/launcher",
+  "api/event-bus",
 ] as const;
 export type CoreApiType = (typeof CORE_API_TYPES)[number];
 
 export const CORE_ENDPOINT_TYPES = [
-  "resource",
-  "collection",
-  "operation",
-  "streamEndpoint",
-  "webhookEndpoint",
+  "api/resource",
+  "api/collection",
+  "api/operation",
+  "api/stream",
+  "api/webhook-endpoint",
 ] as const;
 export type CoreEndpointType = (typeof CORE_ENDPOINT_TYPES)[number];
 
+export const CORE_DATABASE_TYPES = [
+  "db/relational",
+  "db/document",
+  "db/keyval",
+] as const;
+export type CoreDatabaseType = (typeof CORE_DATABASE_TYPES)[number];
+
+export const CORE_DATA_TYPES = [
+  "data/table",
+  "data/column",
+  "data/row",
+  "data/cell",
+  "data/collection",
+  "data/map",
+  "data/form",
+  "data/record",
+  "data/document",
+  "data/keyval",
+  "data/field",
+  "db/schema",
+  "db/table-def",
+  "db/collection-def",
+  "db/column-def",
+  "db/index-def",
+  "db/keyspace-def",
+  "db/query",
+  "db/results",
+  "term/history",
+  "term/command",
+] as const;
+export type CoreDataType = (typeof CORE_DATA_TYPES)[number];
+
+export const CORE_OBJECT_TYPES = [
+  "storage/volume",
+  "storage/bucket",
+  "storage/directory",
+  "storage/prefix",
+  "object/file",
+  "object/blob",
+  "object/archive",
+  "object/document",
+  "object/image",
+  "object/video",
+  "object/audio",
+  "substructure/heading",
+  "substructure/section",
+  "substructure/page",
+  "substructure/frame",
+  "substructure/segment",
+  "substructure/track",
+  "substructure/layer",
+  "substructure/region",
+] as const;
+export type CoreObjectType = (typeof CORE_OBJECT_TYPES)[number];
+
 export const CORE_STRUCTURE_TYPES = [
-  "form",
-  "section",
-  "stack",
-  "grid",
-  "table",
-  "column",
-  "row",
-  "cell",
-  "paragraph",
-  "heading",
-  "list",
-  "listItem",
-  "blockquote",
-  "codeBlock",
+  "layout/stack",
+  "layout/grid",
+  "layout/split",
+  "layout/section",
+  "layout/panel",
+  "layout/toolbar",
+  "layout/tab-bar",
+  "layout/tab",
+  "doc/heading",
+  "doc/paragraph",
+  "doc/list",
+  "doc/list-item",
+  "doc/blockquote",
+  "doc/code-block",
 ] as const;
 export type CoreStructureType = (typeof CORE_STRUCTURE_TYPES)[number];
 
+export const CORE_COMPONENT_TYPES = [
+  "media/video-player",
+  "media/audio-player",
+  "ui/code-editor",
+  "ui/file-tree",
+  "robotics/arm-module",
+  "robotics/sensor-pod",
+] as const;
+export type CoreComponentType = (typeof CORE_COMPONENT_TYPES)[number];
+
+export const CORE_DOCUMENT_TYPES = [
+  "doc/rich-text",
+  "doc/markdown",
+  "doc/page-doc",
+] as const;
+export type CoreDocumentType = (typeof CORE_DOCUMENT_TYPES)[number];
+
 export const CORE_VIEW_TYPES = [
-  "text",
-  "span",
-  "label",
-  "badge",
-  "code",
-  "image",
-  "icon",
-  "videoSurface",
-  "audioOutput",
-  "canvas",
-  "progress",
+  "view/text",
+  "view/span",
+  "view/label",
+  "view/badge",
+  "view/code",
+  "view/image",
+  "view/icon",
+  "view/video-surface",
+  "view/audio-output",
+  "view/canvas",
+  "view/progress",
+  "term/screen",
 ] as const;
 export type CoreViewType = (typeof CORE_VIEW_TYPES)[number];
 
 export const CORE_EDITABLE_TYPES = [
-  "textField",
-  "textArea",
-  "numberField",
-  "passwordField",
-  "searchField",
-  "checkbox",
-  "switch",
-  "toggleButton",
-  "radioGroup",
-  "radio",
-  "select",
-  "comboBox",
-  "slider",
-  "rangeSlider",
-  "dateField",
-  "colorField",
-  "voiceInput",
+  "input/text",
+  "input/textarea",
+  "input/number",
+  "input/password",
+  "input/search",
+  "input/checkbox",
+  "input/switch",
+  "input/toggle",
+  "input/radio-group",
+  "input/radio",
+  "input/select",
+  "input/combobox",
+  "input/slider",
+  "input/range-slider",
+  "input/date",
+  "input/color",
+  "input/voice",
 ] as const;
 export type CoreEditableType = (typeof CORE_EDITABLE_TYPES)[number];
 
 export const CORE_CONTROL_TYPES = [
-  "button",
-  "iconButton",
-  "menuItem",
-  "link",
-  "command",
-  "toolbarButton",
+  "control/button",
+  "control/icon-button",
+  "control/menu-item",
+  "control/link",
+  "control/command",
+  "control/toolbar-button",
 ] as const;
 export type CoreControlType = (typeof CORE_CONTROL_TYPES)[number];
 
+export const CORE_CHANNEL_TYPES = [
+  "media/video",
+  "media/audio",
+  "graphics/canvas-ops",
+  "term/pty",
+  "sensor/camera",
+  "sensor/depth",
+  "sensor/lidar",
+  "sensor/mic",
+  "sensor/imu",
+  "actuator/speaker",
+  "actuator/joint",
+  "actuator/gripper",
+  "event/stream",
+] as const;
+export type CoreChannelType = (typeof CORE_CHANNEL_TYPES)[number];
+
+export const CORE_TREE_TYPES = [
+  "env/composite",
+  "env/desktop",
+  "env/browser",
+  "env/robotics",
+  "env/cloud",
+  "storage/filesystem",
+  "storage/prefix-tree",
+  "db/relational",
+  "db/document",
+  "db/keyval",
+  "api/service",
+  "hooks/downstream",
+] as const;
+export type CoreTreeType = (typeof CORE_TREE_TYPES)[number];
+
 export const CORE_BUILTIN_TYPES = {
+  ou: CORE_OU_TYPES,
   interface: CORE_INTERFACE_TYPES,
   api: CORE_API_TYPES,
   endpoint: CORE_ENDPOINT_TYPES,
+  database: CORE_DATABASE_TYPES,
+  data: CORE_DATA_TYPES,
+  object: CORE_OBJECT_TYPES,
   structure: CORE_STRUCTURE_TYPES,
+  component: CORE_COMPONENT_TYPES,
+  document: CORE_DOCUMENT_TYPES,
   view: CORE_VIEW_TYPES,
   editable: CORE_EDITABLE_TYPES,
   control: CORE_CONTROL_TYPES,
+  channel: CORE_CHANNEL_TYPES,
 } as const;
+
+export const STANDARD_METHODS = [
+  "read",
+  "write",
+  "edit",
+  "create",
+  "list",
+  "query",
+  "filter",
+  "sort",
+  "remove",
+  "removeMany",
+  "copy",
+  "move",
+  "invoke",
+] as const;
+export type StandardMethodName = (typeof STANDARD_METHODS)[number];
 
 export type AepPrimitive = null | boolean | number | string;
 export type AepValue = AepPrimitive | AepValue[] | { [key: string]: AepValue };
@@ -176,23 +344,32 @@ export type MetaMap = Record<string, AepValue>;
 export type PropertyMap = Record<string, AepValue>;
 export type SchemaObject = Record<string, AepValue>;
 export type Path = string;
+export type MimeTypeTag = string;
+export type TypeTag = MimeTypeTag;
+export type TreeType = MimeTypeTag;
+export type TypePattern = string;
 
 export type NodeKind =
   | "ou"
   | "interface"
   | "api"
   | "endpoint"
-  | "channel"
+  | "database"
+  | "data"
+  | "object"
   | "structure"
   | "component"
   | "document"
   | "view"
   | "editable"
-  | "control";
+  | "control"
+  | "channel";
+
+export type Locality = "physical" | "logical";
 export type Direction = "sense" | "act" | "duplex";
 export type DeliveryMode = "stream" | "stream+seek";
 export type PayloadMode = "binary" | "event";
-export type RenderMode = "renderMinimal" | "renderExpress" | "renderFull";
+export type RenderFidelity = "minimal" | "express" | "full";
 export type AuthMode =
   | "unauthenticated"
   | "mtls"
@@ -206,7 +383,8 @@ export type AllowedFactor =
   | "totp"
   | "passkey"
   | "token"
-  | "policy-attestation";
+  | "policy-attestation"
+  | "external-hook";
 export type LeaseMode = "exclusive-write" | "shared-read";
 export type ServiceStatus = "healthy" | "degraded" | "unavailable" | "rate-limited";
 export type TemporalState = "static" | "dynamic";
@@ -218,6 +396,125 @@ export type SideEffect = "none" | "read" | "write";
 export type SeekUnit = "ms" | "seconds" | "frames" | "bytes" | "samples" | "events";
 export type SessionRole = "controller" | "observer";
 export type SessionPolicy = "single-controller" | "multi-controller" | "isolated";
+
+export type ProtocolId =
+  | "aep-core"
+  | "aep-mesh"
+  | "aep-stream"
+  | "aep-ui"
+  | "aep-render"
+  | "aep-terminal"
+  | "aep-storage"
+  | "aep-db"
+  | "aep-script"
+  | "aep-identity"
+  | "aep-access";
+
+export type SuiteProfileName =
+  | "aep-minimal"
+  | "aep-headless"
+  | "aep-interactive"
+  | "aep-browser"
+  | "aep-full";
+
+export interface ProtocolDescriptor {
+  version: string;
+  features: string[];
+}
+
+export type ProtocolMap = Partial<Record<ProtocolId, ProtocolDescriptor>> &
+  Record<string, ProtocolDescriptor | undefined>;
+
+export type FilterOp =
+  | "eq"
+  | "ne"
+  | "lt"
+  | "lte"
+  | "gt"
+  | "gte"
+  | "in"
+  | "contains"
+  | "startsWith"
+  | "exists"
+  | "regex"
+  | "and"
+  | "or"
+  | "not";
+
+export interface FilterExpr {
+  op: FilterOp;
+  field?: string;
+  value?: AepValue;
+  filters?: FilterExpr[];
+  [key: string]: AepValue | FilterExpr[] | undefined;
+}
+
+export type SortDir = "asc" | "desc";
+
+export interface SortSpec {
+  field: string;
+  dir: SortDir;
+}
+
+export interface ViewState {
+  isPartial: boolean;
+  filter?: FilterExpr;
+  sort?: SortSpec[];
+  projection?: string[];
+  offset?: number;
+  limit?: number;
+  cursor?: string;
+  materializedCount: number;
+  totalCount?: number;
+  [key: string]: AepValue | FilterExpr | SortSpec[] | string[] | undefined;
+}
+
+export interface PriorNode {
+  hopId: string;
+  providerId?: string;
+  sessionId?: string;
+  anchorPath?: Path;
+  principalId?: string;
+}
+
+export type RouteKind = "upstream" | "downstream" | "sibling" | "self";
+
+export interface RouteTarget {
+  target: RouteKind;
+  hopId?: string;
+  siblingId?: string;
+}
+
+export interface LayoutPadding {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+}
+
+export interface LayoutSpec {
+  flow?: "vertical" | "horizontal" | "grid" | "split" | "wrap";
+  gap?: number;
+  padding?: number | LayoutPadding;
+  width?: number | "fill" | "hug";
+  height?: number | "fill" | "hug";
+  minWidth?: number;
+  maxWidth?: number;
+  minHeight?: number;
+  maxHeight?: number;
+  flex?: number;
+  align?: "start" | "center" | "end" | "stretch" | "space-between";
+  justify?: "start" | "center" | "end" | "stretch" | "space-between";
+  scroll?: "none" | "vertical" | "horizontal" | "both";
+}
+
+export interface AppearanceSpec {
+  variant?: "default" | "primary" | "secondary" | "muted" | "success" | "warning" | "danger";
+  emphasis?: "subtle" | "normal" | "strong";
+  density?: "compact" | "comfortable";
+  monospace?: boolean;
+  border?: boolean;
+}
 
 export interface ElevationSpec {
   level: ElevationLevel;
@@ -231,7 +528,11 @@ export interface PrincipalDescriptor {
   id: string;
   kind: string;
   displayName?: string;
+  keyId?: string;
+  delegatorId?: string;
   scopes?: string[];
+  claims?: Record<string, AepValue>;
+  effectiveCaveats?: Record<string, AepValue>;
   [key: string]: AepValue | undefined;
 }
 
@@ -270,8 +571,10 @@ export interface ElevationAuditRecord {
   timestamp: string;
   sessionId: string;
   principalId?: string;
+  priorNodes?: PriorNode[];
   grantId?: string;
   challengeId?: string;
+  approvalId?: string;
   targetPath?: Path;
   operation: string;
   level: ElevationLevel;
@@ -321,13 +624,33 @@ export interface Region {
   coordSpace?: "pixel" | "normalized" | string;
 }
 
+export type CropRegion = Region;
+
+export interface ResizeSpec {
+  width?: number;
+  height?: number;
+  scale?: number;
+  fit?: "contain" | "cover" | "stretch";
+}
+
+export interface RenderSettings {
+  fidelity?: RenderFidelity;
+  format?: MimeTypeTag;
+  quality?: number;
+  crop?: CropRegion;
+  resize?: ResizeSpec;
+  maxDepth?: number;
+  annotatePaths?: boolean;
+  [key: string]: unknown;
+}
+
 export interface MethodDecl {
   name: string;
   description?: string;
   inputSchema?: SchemaObject;
   outputSchema?: SchemaObject;
   mode?: InvocationMode;
-  sideEffects?: SideEffect;
+  sideEffects: SideEffect;
   elevation?: ElevationSpec;
   meta?: MetaMap;
 }
@@ -344,7 +667,7 @@ export interface CaptureDescriptor {
   mediaType?: string;
   refId?: string;
   regionSupported?: boolean;
-  modes?: RenderMode[];
+  fidelities?: RenderFidelity[];
   [key: string]: AepValue | undefined;
 }
 
@@ -360,6 +683,7 @@ export interface NodeState {
   value?: AepValue;
   binaryRef?: BinaryRef;
   channelRef?: Path;
+  view?: ViewState;
   focused?: boolean;
   pressed?: boolean;
   valid?: boolean;
@@ -372,15 +696,16 @@ export interface NodeState {
   playbackState?: PlaybackState;
   positionMs?: number;
   selection?: SelectionState;
-  status?: ServiceStatus;
-  [key: string]: AepValue | BinaryRef | SelectionState | undefined;
+  status?: ServiceStatus | string;
+  [key: string]: AepValue | BinaryRef | SelectionState | ViewState | undefined;
 }
 
 export interface NodeHeader {
   id: string;
   uid?: string;
   kind: NodeKind;
-  type?: string;
+  type?: TypeTag;
+  locality?: Locality;
   revision?: number;
   properties?: PropertyMap;
   state?: NodeState;
@@ -390,49 +715,97 @@ export interface NodeHeader {
   hasChildren?: boolean;
 }
 
-export type OUChild = OUNode | InterfaceNode | ApiNode | ChannelNode;
+export type OUChild =
+  | OUNode
+  | InterfaceNode
+  | ApiNode
+  | DatabaseNode
+  | DataContainerNode
+  | ObjectNode
+  | ChannelNode;
 
 export interface OUNode extends NodeHeader {
   kind: "ou";
   children?: OUChild[];
 }
 
-export type InterfaceChild = ElementNode | InterfaceNode | ChannelNode;
+export type InterfaceChild =
+  | ElementNode
+  | DataContainerNode
+  | ObjectNode
+  | InterfaceNode
+  | ChannelNode;
 
 export interface InterfaceNode extends NodeHeader {
   kind: "interface";
   children?: InterfaceChild[];
 }
 
-export type ApiChild = EndpointNode | ApiNode | ChannelNode;
+export type ApiChild = EndpointNode | ApiNode | DataContainerNode | ObjectNode | ChannelNode;
 
 export interface ApiNode extends NodeHeader {
   kind: "api";
   children?: ApiChild[];
 }
 
-export type EndpointChild = EndpointNode | ChannelNode;
+export type EndpointChild = EndpointNode | DataContainerNode | ObjectNode | ChannelNode;
 
 export interface EndpointNode extends NodeHeader {
   kind: "endpoint";
   children?: EndpointChild[];
 }
 
-export type StructureChild = ElementNode | InterfaceNode;
+export type DatabaseChild = DatabaseNode | DataContainerNode | ObjectNode | ChannelNode;
+
+export interface DatabaseNode extends NodeHeader {
+  kind: "database";
+  children?: DatabaseChild[];
+}
+
+export type DataChild =
+  | DataContainerNode
+  | ElementNode
+  | ObjectNode
+  | InterfaceNode
+  | ChannelNode;
+
+export interface DataContainerNode extends NodeHeader {
+  kind: "data";
+  children?: DataChild[];
+}
+
+export type ObjectChild =
+  | ObjectNode
+  | DataContainerNode
+  | StructureElementNode
+  | ViewElementNode
+  | ChannelNode;
+
+export interface ObjectNode extends NodeHeader {
+  kind: "object";
+  children?: ObjectChild[];
+}
+
+export type StructureChild = ElementNode | DataContainerNode | ObjectNode | InterfaceNode;
 
 export interface StructureElementNode extends NodeHeader {
   kind: "structure";
   children?: StructureChild[];
 }
 
-export type ComponentChild = ElementNode | InterfaceNode | ChannelNode;
+export type ComponentChild =
+  | ElementNode
+  | DataContainerNode
+  | ObjectNode
+  | InterfaceNode
+  | ChannelNode;
 
 export interface ComponentElementNode extends NodeHeader {
   kind: "component";
   children?: ComponentChild[];
 }
 
-export type DocumentChild = ElementNode | InterfaceNode;
+export type DocumentChild = ElementNode | DataContainerNode | ObjectNode | InterfaceNode;
 
 export interface DocumentElementNode extends NodeHeader {
   kind: "document";
@@ -464,7 +837,7 @@ export type ElementNode =
 
 export interface ChannelNode extends NodeHeader {
   kind: "channel";
-  mediaType: string;
+  mediaType: MimeTypeTag;
   direction: Direction;
   deliveryMode: DeliveryMode;
   payloadMode?: PayloadMode;
@@ -472,20 +845,30 @@ export interface ChannelNode extends NodeHeader {
   streamRef?: StreamRef;
 }
 
-export type BodyChild = OUNode | InterfaceNode | ApiNode | ChannelNode;
+export type BodyChild =
+  | OUNode
+  | InterfaceNode
+  | ApiNode
+  | DatabaseNode
+  | DataContainerNode
+  | ObjectNode
+  | ChannelNode;
 
 export type AepNode =
   | OUNode
   | InterfaceNode
   | ApiNode
   | EndpointNode
-  | ChannelNode
+  | DatabaseNode
+  | DataContainerNode
+  | ObjectNode
   | StructureElementNode
   | ComponentElementNode
   | DocumentElementNode
   | ViewElementNode
   | EditableElementNode
-  | ControlElementNode;
+  | ControlElementNode
+  | ChannelNode;
 
 export interface BodyRoot {
   path: "/";
@@ -503,16 +886,11 @@ export interface Root {
 export interface CapabilitiesObject {
   profile?: string;
   nodeKinds: NodeKind[];
-  channelDirections: Direction[];
-  deliveryModes: DeliveryMode[];
-  channelPayloadModes?: PayloadMode[];
   queries?: {
     treeQuery?: boolean;
     loadChildren?: boolean;
-  };
-  passthrough?: {
-    enabled: boolean;
-    maxDepth?: number;
+    typeWildcards?: boolean;
+    localityFilter?: boolean;
   };
   sessions?: {
     policy?: SessionPolicy;
@@ -525,14 +903,14 @@ export interface CapabilitiesObject {
     replayWindowEvents?: number;
     sessionTtlMs?: number;
   };
-  dataPlane: {
-    binaryReferences: boolean;
-    streamReferences: boolean;
-    seek: boolean;
-    sample: boolean;
+  dataPlane?: {
+    binaryReferences?: boolean;
+    streamReferences?: boolean;
+    seek?: boolean;
+    sample?: boolean;
   };
   rendering?: {
-    serverModes?: RenderMode[];
+    fidelities?: RenderFidelity[];
     formats?: string[];
     pathAnnotations?: boolean;
   };
@@ -540,6 +918,8 @@ export interface CapabilitiesObject {
     mode: string;
     supportedModes?: string[];
     elevation?: boolean;
+    authorizationHook?: "none" | "local-static" | "external";
+    approvalHook?: boolean;
     reserved?: boolean;
   };
   vocabularies?: string[];
@@ -588,6 +968,7 @@ export interface RequestEnvelope {
   id: string;
   method: string;
   params?: unknown;
+  route?: RouteTarget;
 }
 
 export interface SuccessResponseEnvelope {
@@ -612,6 +993,7 @@ export interface NotificationEnvelope {
   method: string;
   params?: unknown;
   seq?: number;
+  route?: RouteTarget;
 }
 
 export type ControlEnvelope =
@@ -620,10 +1002,19 @@ export type ControlEnvelope =
   | ErrorResponseEnvelope
   | NotificationEnvelope;
 
+export interface DownstreamExportConfig {
+  enabled: boolean;
+  treeType?: TreeType;
+  protocols?: ProtocolMap;
+}
+
 export interface SessionInitializeParams {
   clientInfo: ClientInfo;
   supportedVersions: string[];
-  capabilities: Partial<CapabilitiesObject>;
+  protocols?: ProtocolMap;
+  capabilities?: Partial<CapabilitiesObject>;
+  priorNodes?: PriorNode[];
+  downstreamExport?: DownstreamExportConfig;
   security?: SecurityDescriptor;
   session?: {
     role?: SessionRole;
@@ -634,6 +1025,7 @@ export interface SessionInitializeParams {
 export interface SessionInitializeResult {
   protocolVersion: string;
   serverInfo: ServerInfo;
+  protocols: ProtocolMap;
   authRequired?: boolean;
   challenge?: AuthChallenge;
   head?: MetaMap;
@@ -771,7 +1163,9 @@ export interface TreeQueryParams {
   rootPath?: Path;
   uids?: string[];
   kinds?: NodeKind[];
-  types?: string[];
+  types?: TypePattern[];
+  locality?: Locality;
+  hasProtocol?: ProtocolId;
   properties?: TreeQueryKeyValueFilter[];
   state?: TreeQueryKeyValueFilter[];
   meta?: TreeQueryKeyValueFilter[];
@@ -847,6 +1241,42 @@ export interface NodeInvokeResult<T = unknown> {
   result: T;
 }
 
+export interface ApprovalPreview {
+  summary: string;
+  diff?: string;
+  params?: AepValue;
+}
+
+export interface ApprovalRequestParams {
+  approvalId: string;
+  challengeId?: string;
+  principal?: PrincipalDescriptor | Record<string, AepValue>;
+  priorNodes?: PriorNode[];
+  targetPath: Path;
+  operation: string;
+  reason: string;
+  riskLevel?: "low" | "medium" | "high" | "critical";
+  preview?: ApprovalPreview;
+  expiresAt: string;
+}
+
+export interface ApprovalResolveParams {
+  approvalId: string;
+  decision: "approved" | "denied";
+  approver?: {
+    id: string;
+    kind: string;
+  };
+  comment?: string;
+  receipt?: string;
+}
+
+export interface ApprovalResolveResult {
+  approvalId: string;
+  decision: "approved" | "denied";
+  resolved: true;
+}
+
 export interface HeadUpdatedParams {
   head: MetaMap;
 }
@@ -905,17 +1335,17 @@ export interface SessionLeaseUpdatedParams {
 }
 
 export interface GetBinaryOptions {
-  region?: Region;
-  format?: string;
-  maxWidth?: number;
-  maxHeight?: number;
-  mode?: RenderMode;
-  annotatePaths?: boolean;
+  offset?: number;
+  length?: number;
+  format?: MimeTypeTag;
   [key: string]: unknown;
 }
 
 export interface GetBinaryParams {
-  refId: string;
+  refId?: string;
+  path?: Path;
+  uid?: string;
+  followMoves?: boolean;
   grantId?: string;
   params?: GetBinaryOptions;
 }
@@ -923,45 +1353,77 @@ export interface GetBinaryParams {
 export interface GetBinaryResult {
   reference: BinaryRef;
   data: Uint8Array;
-  pathMap?: Record<string, Path>;
 }
 
-export interface DataRenderOptions {
-  format?: string;
-  region?: Region;
-  maxWidth?: number;
-  maxHeight?: number;
-  annotatePaths?: boolean;
-  maxDepth?: number;
-  [key: string]: unknown;
+export interface PutBinaryParams {
+  path: Path;
+  refId?: string;
+  mediaType: MimeTypeTag;
+  overwrite?: boolean;
+  expectedRevision?: number;
+  offset?: number;
+  totalSizeBytes?: number;
+  isFinal?: boolean;
+  data: Uint8Array;
+  grantId?: string;
+}
+
+export interface PutBinaryResult {
+  path: Path;
+  uid?: string;
+  reference: BinaryRef;
+  revision?: number;
+  writtenBytes: number;
 }
 
 export interface DataRenderParams {
   path?: Path;
   uid?: string;
   followMoves?: boolean;
-  mode: RenderMode;
   grantId?: string;
-  params?: DataRenderOptions;
+  settings?: RenderSettings;
 }
 
 export interface DataRenderResult {
   path: Path;
   resolvedPath?: Path;
-  mode: RenderMode;
-  mediaType: string;
+  fidelity: RenderFidelity;
+  mediaType: MimeTypeTag;
+  dimensions?: {
+    width: number;
+    height: number;
+  };
   reference?: BinaryRef;
   data: Uint8Array | string;
   pathMap?: Record<string, Path>;
 }
 
+export interface RenderHitTestParams {
+  path?: Path;
+  x: number;
+  y: number;
+  coordSpace?: "pixel" | "normalized" | string;
+}
+
+export interface RenderHitTestResult {
+  path: Path;
+  uid?: string;
+  kind: NodeKind;
+  bounds: Region;
+}
+
 export interface ChannelOpenOptions {
-  maxFps?: number;
+  resolution?: { width: number; height: number };
+  frameRate?: number;
   sampleRate?: number;
+  bitrate?: number;
+  quality?: number;
+  volume?: number;
+  muted?: boolean;
+  crop?: CropRegion;
+  encoding?: string;
   startOffset?: number;
   unit?: SeekUnit;
-  region?: Region;
-  encoding?: string;
   eventFilter?: {
     names?: string[];
   };
@@ -984,7 +1446,31 @@ export interface ChannelOpenResult {
   resolvedPath?: Path;
   reference: StreamRef;
   direction: Direction;
-  payloadMode?: PayloadMode;
+  payloadMode: PayloadMode;
+}
+
+export interface ChannelConfigureParams {
+  subscriptionId?: string;
+  path?: Path;
+  uid?: string;
+  params: {
+    volume?: number;
+    muted?: boolean;
+    resolution?: { width: number; height: number };
+    frameRate?: number;
+    bitrate?: number;
+    quality?: number;
+    crop?: CropRegion | null;
+    codec?: MimeTypeTag;
+    eventFilter?: {
+      names?: string[];
+    };
+  };
+}
+
+export interface ChannelConfigureResult {
+  applied: Record<string, AepValue>;
+  revision?: number;
 }
 
 export interface ChannelSendParams {
@@ -992,7 +1478,7 @@ export interface ChannelSendParams {
   leaseId?: string;
   sequence?: number;
   timestamp?: string;
-  mediaType?: string;
+  mediaType?: MimeTypeTag;
   data?: Uint8Array;
   event?: ChannelEvent;
   isFinal?: boolean;
@@ -1031,7 +1517,7 @@ export interface ChannelSampleResult {
   resolvedPath?: Path;
   offset: number;
   unit?: SeekUnit;
-  mediaType: string;
+  mediaType: MimeTypeTag;
   timestamp?: string;
   data?: Uint8Array;
   event?: ChannelEvent;
@@ -1051,7 +1537,7 @@ export interface ChannelChunkParams {
   refId: string;
   sequence: number;
   timestamp: string;
-  mediaType: string;
+  mediaType: MimeTypeTag;
   offset?: number;
   data?: Uint8Array;
   event?: ChannelEvent;
@@ -1062,4 +1548,406 @@ export interface ChannelClosedParams {
   subscriptionId: string;
   refId: string;
   reason?: string;
+}
+
+/* --- aep-mesh RPCs & Notifications --- */
+export interface TreeMountParams {
+  mountId?: string;
+  mode?: "pull" | "push";
+  anchorPath: Path;
+  remotePath?: Path;
+  connection?: Record<string, unknown> | string;
+  treeType?: TreeType;
+  replace?: boolean;
+  lazy?: boolean;
+  timeoutMs?: number;
+  authPropagation?: Record<string, unknown>;
+  allowElevation?: boolean;
+  body?: BodyChild[];
+  head?: MetaMap;
+  nodeKind?: Exclude<NodeKind, "channel">;
+}
+
+export interface TreeMountResult {
+  mountId: string;
+  anchorPath: Path;
+  status: "mounted" | "pending";
+  protocols: ProtocolMap;
+}
+
+export interface TreeUnmountParams {
+  mountId?: string;
+  anchorPath?: Path;
+  force?: boolean;
+}
+
+export interface TreeUnmountResult {
+  unmounted: true;
+  mountId: string;
+  anchorPath: Path;
+}
+
+export interface TreeListMountsParams {
+  rootPath?: Path;
+}
+
+export interface MountSummary {
+  mountId: string;
+  anchorPath: Path;
+  remotePath: Path;
+  mode: "pull" | "push";
+  status: "healthy" | "degraded" | "unavailable";
+  treeType?: TreeType;
+  protocols?: ProtocolMap;
+}
+
+export interface TreeListMountsResult {
+  mounts: MountSummary[];
+}
+
+export interface TreeSiblingsParams {
+  path?: Path;
+  types?: TypePattern[];
+  hasProtocol?: ProtocolId;
+}
+
+export interface SiblingDescriptor {
+  siblingId: string;
+  anchorPath: Path;
+  treeType?: TreeType;
+  protocols: ProtocolMap;
+  peerConnectSupported: boolean;
+}
+
+export interface TreeSiblingsResult {
+  siblings: SiblingDescriptor[];
+}
+
+export interface PeerConnectParams {
+  targetSiblingId: string;
+  requestedProtocols: ProtocolId[];
+  scopes?: string[];
+  ttlMs?: number;
+}
+
+export interface PeerConnectResult {
+  peerSessionId: string;
+  transport: "quic" | "webrtc" | "wss";
+  uri: string;
+  tlsPinSha256?: string[];
+  peerToken: string;
+  expiresAt: string;
+}
+
+export interface MountAttachedParams {
+  mountId: string;
+  anchorPath: Path;
+  mode: "pull" | "push";
+  treeType?: TreeType;
+  protocols?: ProtocolMap;
+}
+
+export interface MountDetachedParams {
+  mountId: string;
+  anchorPath: Path;
+  reason?: string;
+}
+
+export interface MountStatusChangedParams {
+  mountId: string;
+  anchorPath: Path;
+  status: "healthy" | "degraded" | "unavailable";
+  error?: AepErrorObject;
+}
+
+/* --- aep-script RPCs --- */
+export type ScriptEngine = "wasm" | "js";
+
+export interface ScriptCapabilities {
+  allowedPaths: Path[];
+  allowedRoutes?: RouteKind[];
+  allowedSideEffects: SideEffect[];
+  allowChannels?: boolean;
+  maxCalls?: number;
+}
+
+export interface ScriptLimits {
+  maxMemoryBytes?: number;
+  maxFuel?: number;
+  timeoutMs?: number;
+}
+
+export interface ScriptExecParams {
+  engine: ScriptEngine;
+  code: Uint8Array | string;
+  entry?: string;
+  input?: AepValue;
+  capabilities: ScriptCapabilities;
+  limits?: ScriptLimits;
+  grantId?: string;
+}
+
+export interface ScriptExecResult {
+  output: AepValue;
+  stats: {
+    fuelUsed?: number;
+    durationMs: number;
+    hostCallCount: number;
+  };
+}
+
+export interface ScriptDefineMethodParams {
+  targetPath: Path;
+  methodName: string;
+  description?: string;
+  inputSchema?: SchemaObject;
+  outputSchema?: SchemaObject;
+  sideEffects: SideEffect;
+  engine: ScriptEngine;
+  code: Uint8Array | string;
+  capabilities: ScriptCapabilities;
+  limits?: ScriptLimits;
+  ttlMs?: number;
+  scope?: "session" | "persistent";
+}
+
+export interface ScriptDefineMethodResult {
+  targetPath: Path;
+  methodName: string;
+  revision?: number;
+}
+
+export interface ScriptRemoveMethodParams {
+  targetPath: Path;
+  methodName: string;
+}
+
+export interface ScriptRemoveMethodResult {
+  removed: boolean;
+}
+
+export interface ScriptListMethodsParams {
+  rootPath?: Path;
+}
+
+export interface ScriptMethodSummary {
+  targetPath: Path;
+  methodName: string;
+  engine: ScriptEngine;
+  scope: "session" | "persistent";
+  expiresAt?: string;
+}
+
+export interface ScriptListMethodsResult {
+  methods: ScriptMethodSummary[];
+}
+
+/* --- aep-identity RPCs & Notifications --- */
+export interface CaveatSpec {
+  issuerId?: string;
+  subjectKey?: string;
+  hopId?: string;
+  allowedPaths?: Path[];
+  allowedTypes?: TypePattern[];
+  allowedSideEffects?: SideEffect[];
+  maxElevation?: ElevationLevel;
+  expiresAt?: string;
+  nonce?: string;
+}
+
+export interface CaveatSummary extends CaveatSpec {
+  issuerId: string;
+  subjectKey: string;
+  expiresAt: string;
+  nonce: string;
+}
+
+export interface IdentityWhoamiResult {
+  principal: PrincipalDescriptor;
+  delegationChain: CaveatSummary[];
+  effectiveCaveats: Record<string, AepValue>;
+  channelBound: boolean;
+}
+
+export interface IdentityDelegateParams {
+  subjectKey: string;
+  subjectId?: string;
+  caveats: CaveatSpec;
+  ttlMs: number;
+}
+
+export interface IdentityDelegateResult {
+  token: string;
+  delegationId: string;
+  expiresAt: string;
+}
+
+export interface IdentityRevokeParams {
+  delegationId: string;
+  reason?: string;
+}
+
+export interface IdentityRevokeResult {
+  revoked: true;
+  delegationId: string;
+}
+
+export interface IdentityRevokedParams {
+  delegationId: string;
+  revokedAt: string;
+  reason?: string;
+}
+
+/* --- aep-access RPCs & Notifications --- */
+export interface AccessRuleSubject {
+  kind?: string;
+  idPattern?: string;
+}
+
+export interface AccessRuleLineage {
+  requireHops?: string[];
+  forbidHops?: string[];
+}
+
+export interface ApprovalPolicySpec {
+  quorum?: number;
+  approverKinds?: Array<"human" | "supervisor-agent" | "external-webhook">;
+  requireDiffPreview?: boolean;
+  requireSignedReceipt?: boolean;
+}
+
+export interface AccessRule {
+  id: string;
+  priority?: number;
+  subjects?: AccessRuleSubject[];
+  lineage?: AccessRuleLineage;
+  paths?: Path[];
+  kinds?: NodeKind[];
+  types?: TypePattern[];
+  locality?: Locality;
+  operations?: string[];
+  sideEffects?: SideEffect[];
+  effect: "allow" | "deny" | "elevate";
+  elevation?: ElevationSpec;
+  approvalPolicy?: ApprovalPolicySpec;
+}
+
+export interface AccessCheckParams {
+  items: Array<{
+    path: Path;
+    operation: string;
+    sideEffects?: SideEffect;
+  }>;
+}
+
+export interface AccessCheckResult {
+  results: Array<{
+    path: Path;
+    operation: string;
+    effect: "allow" | "deny" | "elevate";
+    ruleId?: string;
+    elevation?: ElevationSpec;
+  }>;
+}
+
+export interface AccessResolveParams {
+  principal?: PrincipalDescriptor;
+  sessionRole: SessionRole;
+  priorNodes?: PriorNode[];
+  routeTarget?: RouteKind;
+  targetPath: Path;
+  nodeKind?: NodeKind;
+  nodeType?: TypeTag;
+  locality?: Locality;
+  operation: string;
+  sideEffects: SideEffect;
+  grantId?: string;
+}
+
+export interface AccessResolveResult {
+  effect: "allow" | "deny" | "elevate";
+  ruleId?: string;
+  elevation?: ElevationSpec;
+  ttlMs?: number;
+}
+
+export interface AccessResolveBatchParams {
+  context: {
+    principal?: PrincipalDescriptor;
+    sessionRole: SessionRole;
+    priorNodes?: PriorNode[];
+  };
+  items: Array<{
+    targetPath: Path;
+    nodeKind?: NodeKind;
+    nodeType?: TypeTag;
+    operation: string;
+    sideEffects: SideEffect;
+  }>;
+}
+
+export interface AccessResolveBatchResult {
+  results: Array<{
+    effect: "allow" | "deny" | "elevate";
+    ruleId?: string;
+    elevation?: ElevationSpec;
+  }>;
+  ttlMs?: number;
+}
+
+export interface AccessGetPolicyParams {
+  rootPath?: Path;
+  grantId?: string;
+}
+
+export interface AccessGetPolicyResult {
+  revision: number;
+  rules: AccessRule[];
+}
+
+export interface AccessSetPolicyParams {
+  rules: AccessRule[];
+  expectedRevision?: number;
+  grantId?: string;
+}
+
+export interface AccessSetPolicyResult {
+  revision: number;
+  ruleCount: number;
+}
+
+export interface AccessPatchRulesParams {
+  upsert?: AccessRule[];
+  removeIds?: string[];
+  expectedRevision?: number;
+  grantId?: string;
+}
+
+export interface AccessPatchRulesResult {
+  revision: number;
+}
+
+export interface AccessListApprovalsParams {
+  status?: "pending" | "approved" | "denied" | "expired";
+}
+
+export interface ApprovalSummary {
+  approvalId: string;
+  status: "pending" | "approved" | "denied" | "expired";
+  targetPath: Path;
+  operation: string;
+  reason: string;
+  riskLevel?: "low" | "medium" | "high" | "critical";
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface AccessListApprovalsResult {
+  approvals: ApprovalSummary[];
+}
+
+export interface AccessInvalidatedParams {
+  paths?: Path[];
+  principals?: string[];
+  all?: boolean;
 }

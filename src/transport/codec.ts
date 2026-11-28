@@ -1,9 +1,11 @@
 import { AEP_ERROR_CODES, AepError } from "../core/errors.js";
-import type { ControlEnvelope } from "../core/types.js";
+import type { ControlEnvelope, RouteTarget } from "../core/types.js";
 import type { Codec } from "./types.js";
 
 const FRAME_MAGIC_CONTROL_JSON = 0x01;
 const FRAME_MAGIC_BINARY_CARRIER = 0x02;
+
+const VALID_ROUTE_TARGETS = new Set(["upstream", "downstream", "sibling", "self"]);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -17,6 +19,22 @@ function toUint8Array(data: unknown): Uint8Array | null {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
   return null;
+}
+
+function validateRouteTarget(route: unknown): RouteTarget | undefined {
+  if (route === undefined) {
+    return undefined;
+  }
+  if (!isPlainObject(route) || typeof route["target"] !== "string" || !VALID_ROUTE_TARGETS.has(route["target"])) {
+    throw new AepError(AEP_ERROR_CODES.INVALID_MESSAGE, "Envelope route.target is invalid");
+  }
+  if (route["hopId"] !== undefined && typeof route["hopId"] !== "string") {
+    throw new AepError(AEP_ERROR_CODES.INVALID_MESSAGE, "Envelope route.hopId must be a string");
+  }
+  if (route["siblingId"] !== undefined && typeof route["siblingId"] !== "string") {
+    throw new AepError(AEP_ERROR_CODES.INVALID_MESSAGE, "Envelope route.siblingId must be a string");
+  }
+  return route as unknown as RouteTarget;
 }
 
 function isBinaryReferenceResult(result: unknown): result is Record<string, unknown> {
@@ -37,7 +55,7 @@ function isBinaryRenderResult(result: unknown): result is Record<string, unknown
     return false;
   }
   return (
-    typeof result["mode"] === "string" &&
+    typeof result["fidelity"] === "string" &&
     typeof result["mediaType"] === "string" &&
     Object.prototype.hasOwnProperty.call(result, "data") &&
     !result["mediaType"].startsWith("text/") &&
@@ -63,6 +81,7 @@ export function validateControlEnvelope(value: unknown): ControlEnvelope {
     if (typeof value["method"] !== "string" || value["method"].length === 0) {
       throw new AepError(AEP_ERROR_CODES.INVALID_MESSAGE, "Request envelope missing method");
     }
+    validateRouteTarget(value["route"]);
     return value as unknown as ControlEnvelope;
   }
   if (kind === "response") {
@@ -93,6 +112,7 @@ export function validateControlEnvelope(value: unknown): ControlEnvelope {
         "Notification envelope seq must be a non-negative integer",
       );
     }
+    validateRouteTarget(value["route"]);
     return value as unknown as ControlEnvelope;
   }
   throw new AepError(
@@ -103,12 +123,14 @@ export function validateControlEnvelope(value: unknown): ControlEnvelope {
 
 interface ExtractedBinaryPayload {
   headerEnvelope: ControlEnvelope;
+  field: "data" | "code";
   bytes: Uint8Array;
 }
 
 function extractBinaryCarrier(envelope: ControlEnvelope): ExtractedBinaryPayload | null {
   if (
-    (envelope.kind === "request" && envelope.method === "channel.send") ||
+    (envelope.kind === "request" &&
+      (envelope.method === "channel.send" || envelope.method === "data.putBinary")) ||
     (envelope.kind === "notification" && envelope.method === "channel.chunk")
   ) {
     if (isPlainObject(envelope.params)) {
@@ -118,9 +140,28 @@ function extractBinaryCarrier(envelope: ControlEnvelope): ExtractedBinaryPayload
         delete paramsCopy["data"];
         return {
           headerEnvelope: { ...envelope, params: paramsCopy },
+          field: "data",
           bytes,
         };
       }
+    }
+    return null;
+  }
+
+  if (
+    envelope.kind === "request" &&
+    (envelope.method === "script.exec" || envelope.method === "script.defineMethod") &&
+    isPlainObject(envelope.params)
+  ) {
+    const bytes = toUint8Array(envelope.params["code"]);
+    if (bytes) {
+      const paramsCopy: Record<string, unknown> = { ...envelope.params };
+      delete paramsCopy["code"];
+      return {
+        headerEnvelope: { ...envelope, params: paramsCopy },
+        field: "code",
+        bytes,
+      };
     }
     return null;
   }
@@ -137,6 +178,7 @@ function extractBinaryCarrier(envelope: ControlEnvelope): ExtractedBinaryPayload
       delete resultCopy["data"];
       return {
         headerEnvelope: { ...envelope, result: resultCopy },
+        field: "data",
         bytes,
       };
     }
@@ -156,7 +198,8 @@ function encodeBase64(bytes: Uint8Array): string {
 
 function restoreBinaryCarrier(envelope: ControlEnvelope, bytes: Uint8Array): ControlEnvelope {
   if (
-    (envelope.kind === "request" && envelope.method === "channel.send") ||
+    (envelope.kind === "request" &&
+      (envelope.method === "channel.send" || envelope.method === "data.putBinary")) ||
     (envelope.kind === "notification" && envelope.method === "channel.chunk")
   ) {
     if (!isPlainObject(envelope.params)) {
@@ -167,6 +210,21 @@ function restoreBinaryCarrier(envelope: ControlEnvelope, bytes: Uint8Array): Con
       params: {
         ...envelope.params,
         data: bytes,
+      },
+    };
+  }
+  if (
+    envelope.kind === "request" &&
+    (envelope.method === "script.exec" || envelope.method === "script.defineMethod")
+  ) {
+    if (!isPlainObject(envelope.params)) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_MESSAGE, `${envelope.method} missing params`);
+    }
+    return {
+      ...envelope,
+      params: {
+        ...envelope.params,
+        code: bytes,
       },
     };
   }
@@ -199,13 +257,13 @@ export class JsonTextCodec implements Codec {
       const result = extracted.headerEnvelope.result as Record<string, unknown>;
       return JSON.stringify({
         ...extracted.headerEnvelope,
-        result: { ...result, data: base64 },
+        result: { ...result, [extracted.field]: base64 },
       });
     }
     const msg = extracted.headerEnvelope as { params: Record<string, unknown> };
     return JSON.stringify({
       ...extracted.headerEnvelope,
-      params: { ...msg.params, data: base64 },
+      params: { ...msg.params, [extracted.field]: base64 },
     });
   }
 
@@ -235,7 +293,8 @@ export class JsonTextCodec implements Codec {
 
     const envelope = validateControlEnvelope(parsed);
     if (
-      (envelope.kind === "request" && envelope.method === "channel.send") ||
+      (envelope.kind === "request" &&
+        (envelope.method === "channel.send" || envelope.method === "data.putBinary")) ||
       (envelope.kind === "notification" && envelope.method === "channel.chunk")
     ) {
       if (isPlainObject(envelope.params) && typeof envelope.params["data"] === "string") {
@@ -244,6 +303,23 @@ export class JsonTextCodec implements Codec {
           params: {
             ...envelope.params,
             data: decodeBase64(envelope.params["data"]),
+          },
+        };
+      }
+    } else if (
+      envelope.kind === "request" &&
+      (envelope.method === "script.exec" || envelope.method === "script.defineMethod")
+    ) {
+      if (
+        isPlainObject(envelope.params) &&
+        envelope.params["engine"] === "wasm" &&
+        typeof envelope.params["code"] === "string"
+      ) {
+        return {
+          ...envelope,
+          params: {
+            ...envelope.params,
+            code: decodeBase64(envelope.params["code"]),
           },
         };
       }

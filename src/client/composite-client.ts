@@ -3,6 +3,7 @@ import { AEP_ERROR_CODES, AepError } from "../core/errors.js";
 import {
   isPathWithin,
   isValidPath,
+  matchesTypePattern,
   parsePath,
   rebasePath,
 } from "../core/path.js";
@@ -23,6 +24,8 @@ import {
   type ChannelClosedParams,
   type ChannelCloseResult,
   type ChannelChunkParams,
+  type ChannelConfigureParams,
+  type ChannelConfigureResult,
   type ChannelOpenParams,
   type ChannelSampleParams,
   type ChannelSampleResult,
@@ -34,6 +37,7 @@ import {
   type DataRenderResult,
   type EventDecl,
   type GetBinaryOptions,
+  type GetBinaryParams,
   type GetBinaryResult,
   type MetaMap,
   type MethodDecl,
@@ -50,11 +54,17 @@ import {
   type OUNode,
   type Path,
   type PropertyMap,
+  type ProtocolMap,
+  type PutBinaryParams,
+  type PutBinaryResult,
+  type SiblingDescriptor,
   type TreeGetParams,
   type TreeGetResult,
   type TreeQueryMatch,
   type TreeQueryParams,
   type TreeQueryResult,
+  type TreeSiblingsParams,
+  type TreeSiblingsResult,
 } from "../core/types.js";
 import { validateMountContainment } from "../core/validation.js";
 import type { AepClient } from "./client.js";
@@ -130,7 +140,7 @@ export class AepCompositeClient {
     const { anchorPath, id } = this.normalizeAnchor(idOrAnchorPath);
     if (this.mountsByAnchor.has(anchorPath)) {
       throw new AepError(
-        AEP_ERROR_CODES.INVALID_MESSAGE,
+        AEP_ERROR_CODES.MOUNT_ALREADY_EXISTS,
         `Composite mount already exists at "${anchorPath}"`,
       );
     }
@@ -189,7 +199,7 @@ export class AepCompositeClient {
     const entry = this.mountsByAnchor.get(anchorPath);
     if (!entry) {
       throw new AepError(
-        AEP_ERROR_CODES.NODE_NOT_FOUND,
+        AEP_ERROR_CODES.MOUNT_NOT_FOUND,
         `No composite mount found at "${anchorPath}"`,
       );
     }
@@ -226,10 +236,22 @@ export class AepCompositeClient {
     const profiles = new Set<string>();
     const vocabularies = new Set<string>();
     const versions = new Set<string>();
+    const protocols: ProtocolMap = {};
     const mountsInfo: Record<string, unknown> = {};
 
     for (const entry of this.mountsByAnchor.values()) {
       versions.add(entry.client.protocolVersion);
+      for (const [pid, pdesc] of Object.entries(entry.client.protocols)) {
+        if (!pdesc) continue;
+        const existing = protocols[pid];
+        if (!existing) {
+          protocols[pid] = { version: pdesc.version, features: [...pdesc.features] };
+        } else {
+          const mergedFeatures = [...new Set([...existing.features, ...pdesc.features])];
+          protocols[pid] = { version: existing.version, features: mergedFeatures };
+        }
+      }
+
       const head = entry.client.head;
       const pList = head[HEAD_KEYS.PROFILES];
       if (Array.isArray(pList)) {
@@ -250,6 +272,7 @@ export class AepCompositeClient {
       mountsInfo[entry.mountKey] = {
         anchorPath: entry.anchorPath,
         protocolVersion: entry.client.protocolVersion,
+        protocols: entry.client.protocols,
         ...(entry.client.serverInfo ? { serverInfo: entry.client.serverInfo } : {}),
         connected: !entry.client.isClosed,
       };
@@ -259,10 +282,39 @@ export class AepCompositeClient {
 
     return {
       [HEAD_KEYS.PROTOCOL_VERSION]: negotiatedVersion,
+      [HEAD_KEYS.TREE_TYPE]: "env/composite",
+      [HEAD_KEYS.PROTOCOLS]: protocols as unknown as AepValue,
       [HEAD_KEYS.PROFILES]: [...profiles],
       ...(vocabularies.size > 0 ? { [HEAD_KEYS.VOCABULARIES]: [...vocabularies] } : {}),
       "aep.compositeMounts": mountsInfo as MetaMap[string],
     };
+  }
+
+  listSiblings(params: TreeSiblingsParams = {}): TreeSiblingsResult {
+    const siblings: SiblingDescriptor[] = [];
+    for (const entry of this.mountsByAnchor.values()) {
+      if (params.path && isPathWithin(params.path, entry.anchorPath)) {
+        continue;
+      }
+      if (params.hasProtocol && !entry.client.protocols[params.hasProtocol]) {
+        continue;
+      }
+      if (params.types && params.types.length > 0) {
+        if (!params.types.some((pat) => matchesTypePattern(entry.type, pat))) {
+          continue;
+        }
+      }
+      siblings.push({
+        siblingId: entry.id,
+        anchorPath: entry.anchorPath,
+        ...(typeof entry.client.head[HEAD_KEYS.TREE_TYPE] === "string"
+          ? { treeType: entry.client.head[HEAD_KEYS.TREE_TYPE] as string }
+          : {}),
+        protocols: entry.client.protocols,
+        peerConnectSupported: false,
+      });
+    }
+    return { siblings };
   }
 
   async getTree(params: TreeGetParams = {}): Promise<TreeGetResult> {
@@ -285,9 +337,7 @@ export class AepCompositeClient {
         } else {
           const res = await entry.client.getTree({
             path: entry.sourcePath,
-            ...(childDepth !== undefined
-              ? { maxDepth: entry.sourcePath === "/" ? childDepth : childDepth }
-              : {}),
+            ...(childDepth !== undefined ? { maxDepth: childDepth } : {}),
             includeHead: false,
           });
           children.push(this.buildAnchorNodeFromResult(entry, res.node) as BodyChild);
@@ -336,6 +386,7 @@ export class AepCompositeClient {
       mount.sourcePath,
       mount.anchorPath,
       mount.mountKey,
+      { originPath: downstreamPath },
     );
     if (path === mount.anchorPath && mount.sourcePath !== "/") {
       rewritten.id = mount.id;
@@ -368,6 +419,7 @@ export class AepCompositeClient {
             mount.sourcePath,
             mount.anchorPath,
             mount.mountKey,
+            { originPath: m.path },
           ),
           depth: m.depth,
         })),
@@ -381,7 +433,7 @@ export class AepCompositeClient {
       if (mount.sourcePath === "/") {
         if (params.maxDepth === undefined || params.maxDepth >= 1) {
           const anchorNode = this.buildSyntheticAnchorOu(mount, { hasChildren: true });
-          if (matchesQueryPredicates(anchorNode, params)) {
+          if (matchesQueryPredicates(anchorNode, params, mount.client.protocols)) {
             allMatches.push({ path: mount.anchorPath, node: anchorNode, depth: 1 });
           }
         }
@@ -400,7 +452,9 @@ export class AepCompositeClient {
           const upstreamPath = rebasePath(m.path, "/", mount.anchorPath)!;
           allMatches.push({
             path: upstreamPath,
-            node: rewriteNodeForUpstream(m.node, "/", mount.anchorPath, mount.mountKey),
+            node: rewriteNodeForUpstream(m.node, "/", mount.anchorPath, mount.mountKey, {
+              originPath: m.path,
+            }),
             depth: 1 + m.depth,
           });
         }
@@ -423,6 +477,7 @@ export class AepCompositeClient {
             mount.sourcePath,
             mount.anchorPath,
             mount.mountKey,
+            { originPath: m.path },
           );
           if (m.path === mount.sourcePath) {
             rewritten.id = mount.id;
@@ -469,7 +524,9 @@ export class AepCompositeClient {
       return {
         path,
         children: res.node.children.map((child) =>
-          rewriteNodeForUpstream(child, "/", mount.anchorPath, mount.mountKey),
+          rewriteNodeForUpstream(child, "/", mount.anchorPath, mount.mountKey, {
+            originPath: `/${child.id}`,
+          }),
         ),
         hasMore: false,
       };
@@ -480,7 +537,9 @@ export class AepCompositeClient {
     return {
       path,
       children: res.children.map((child) =>
-        rewriteNodeForUpstream(child, mount.sourcePath, mount.anchorPath, mount.mountKey),
+        rewriteNodeForUpstream(child, mount.sourcePath, mount.anchorPath, mount.mountKey, {
+          originPath: downstreamPath === "/" ? `/${child.id}` : `${downstreamPath}/${child.id}`,
+        }),
       ),
       ...(res.hasMore !== undefined ? { hasMore: res.hasMore } : {}),
       ...(res.nextCursor !== undefined ? { nextCursor: res.nextCursor } : {}),
@@ -567,8 +626,34 @@ export class AepCompositeClient {
     };
   }
 
-  async getBinary(refId: string, params?: GetBinaryOptions): Promise<GetBinaryResult> {
-    const parsed = parseUpstreamRefId(refId);
+  async getBinary(
+    refIdOrParams: string | GetBinaryParams,
+    params?: GetBinaryOptions,
+  ): Promise<GetBinaryResult> {
+    if (typeof refIdOrParams !== "string" && refIdOrParams.path) {
+      const mount = this.findMountForPath(refIdOrParams.path);
+      if (!mount) {
+        throw new AepError(
+          AEP_ERROR_CODES.BINARY_NOT_FOUND,
+          `Mount not found for "${refIdOrParams.path}"`,
+        );
+      }
+      const downstreamPath = rebasePath(refIdOrParams.path, mount.anchorPath, mount.sourcePath)!;
+      const res = await mount.client.getBinary({
+        ...refIdOrParams,
+        path: downstreamPath,
+      });
+      return {
+        reference: {
+          ...res.reference,
+          refId: toUpstreamRefId(mount.mountKey, res.reference.refId),
+        },
+        data: res.data,
+      };
+    }
+
+    const refId = typeof refIdOrParams === "string" ? refIdOrParams : refIdOrParams.refId;
+    const parsed = refId ? parseUpstreamRefId(refId) : null;
     if (!parsed) {
       throw new AepError(AEP_ERROR_CODES.BINARY_NOT_FOUND, `BinaryRef "${refId}" not found`);
     }
@@ -576,13 +661,36 @@ export class AepCompositeClient {
     if (!mount) {
       throw new AepError(AEP_ERROR_CODES.BINARY_NOT_FOUND, `BinaryRef "${refId}" not found`);
     }
-    const res = await mount.client.getBinary(parsed.downstreamRefId, params);
+    const res = await mount.client.getBinary(
+      parsed.downstreamRefId,
+      typeof refIdOrParams === "string" ? params : refIdOrParams.params,
+    );
     return {
       reference: {
         ...res.reference,
         refId: toUpstreamRefId(mount.mountKey, res.reference.refId),
       },
       data: res.data,
+    };
+  }
+
+  async putBinary(params: PutBinaryParams): Promise<PutBinaryResult> {
+    const mount = this.findMountForPath(params.path);
+    if (!mount) {
+      throw new AepError(AEP_ERROR_CODES.NODE_NOT_FOUND, `Mount not found for "${params.path}"`);
+    }
+    const downstreamPath = rebasePath(params.path, mount.anchorPath, mount.sourcePath)!;
+    const res = await mount.client.putBinary({
+      ...params,
+      path: downstreamPath,
+    });
+    return {
+      ...res,
+      path: params.path,
+      reference: {
+        ...res.reference,
+        refId: toUpstreamRefId(mount.mountKey, res.reference.refId),
+      },
     };
   }
 
@@ -616,6 +724,7 @@ export class AepCompositeClient {
       {
         send: (sendParams) => this.sendChannel(sendParams),
         seek: (seekParams) => this.seekChannel(seekParams),
+        configure: (cfgParams) => this.configureChannel(cfgParams),
         close: (subscriptionId) => this.closeChannel(subscriptionId),
       },
     );
@@ -650,6 +759,31 @@ export class AepCompositeClient {
 
     this.subscriptions.set(compositeSubId, entry);
     return compositeSub;
+  }
+
+  async configureChannel(params: ChannelConfigureParams): Promise<ChannelConfigureResult> {
+    if (params.subscriptionId) {
+      const sub = this.subscriptions.get(params.subscriptionId);
+      if (!sub) {
+        throw new AepError(
+          AEP_ERROR_CODES.CHANNEL_NOT_FOUND,
+          `Active composite subscription "${params.subscriptionId}" not found`,
+        );
+      }
+      return await sub.downstreamSub.configure(params.params);
+    }
+    if (params.path) {
+      const mount = this.findMountForPath(params.path);
+      if (!mount) {
+        throw new AepError(AEP_ERROR_CODES.CHANNEL_NOT_FOUND, `Channel "${params.path}" not found`);
+      }
+      const downstreamPath = rebasePath(params.path, mount.anchorPath, mount.sourcePath)!;
+      return await mount.client.configureChannel({ path: downstreamPath, params: params.params });
+    }
+    throw new AepError(
+      AEP_ERROR_CODES.INVALID_PARAMS,
+      "configureChannel requires subscriptionId or path",
+    );
   }
 
   async sendChannel(params: ChannelSendParams): Promise<ChannelSendResult> {
@@ -863,7 +997,8 @@ export class AepCompositeClient {
   ): OUNode {
     const mountMeta: Record<string, AepValue> = {
       providerId: entry.mountKey,
-      status: "connected",
+      status: "healthy",
+      protocols: entry.client.protocols as unknown as AepValue,
     };
     if (options.includeServerInfo && entry.client.serverInfo) {
       mountMeta["serverInfo"] = entry.client.serverInfo as unknown as AepValue;
@@ -890,7 +1025,9 @@ export class AepCompositeClient {
       return this.buildSyntheticAnchorOu(entry, {
         includeServerInfo: true,
         children: node.children.map((child) =>
-          rewriteNodeForUpstream(child, "/", entry.anchorPath, entry.mountKey),
+          rewriteNodeForUpstream(child, "/", entry.anchorPath, entry.mountKey, {
+            originPath: `/${child.id}`,
+          }),
         ) as OUChild[],
       });
     }
@@ -900,6 +1037,7 @@ export class AepCompositeClient {
       entry.sourcePath,
       entry.anchorPath,
       entry.mountKey,
+      { originPath: entry.sourcePath },
     );
     rewritten.id = entry.id;
     return rewritten;
@@ -920,6 +1058,7 @@ export class AepCompositeClient {
           entry.sourcePath,
           entry.anchorPath,
           entry.mountKey,
+          { originPath: ev.parentPath === "/" ? `/${ev.node.id}` : `${ev.parentPath}/${ev.node.id}` },
         );
         for (const handler of this.nodeAddedHandlers) {
           handler({ parentPath, node, ...(ev.index !== undefined ? { index: ev.index } : {}) });
@@ -941,6 +1080,7 @@ export class AepCompositeClient {
           entry.sourcePath,
           entry.anchorPath,
           entry.mountKey,
+          { originPath: ev.path },
         );
         if (ev.path === entry.sourcePath && entry.sourcePath !== "/") {
           node.id = entry.id;
@@ -967,7 +1107,7 @@ export class AepCompositeClient {
               entry.sourcePath,
               entry.anchorPath,
               entry.mountKey,
-              entry.stripMetaPrefixes,
+              { stripMetaPrefixes: entry.stripMetaPrefixes, originPath: ev.toPath },
             )
           : undefined;
         for (const handler of this.nodeMovedHandlers) {

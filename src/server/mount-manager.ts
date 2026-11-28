@@ -5,15 +5,16 @@ import { AEP_ERROR_CODES, AepError } from "../core/errors.js";
 import {
   isPathWithin,
   isValidPath,
+  matchesTypePattern,
   parsePath,
   rebasePath,
   splitParentPath,
 } from "../core/path.js";
 import {
+  parseUpstreamRefId,
   rewriteNodeForUpstream,
   rewriteValueRefsForUpstream,
   toUpstreamRefId,
-  parseUpstreamRefId,
 } from "../core/rewriting.js";
 import { cloneNode, paginateMatches, querySubtree } from "../core/tree-utils.js";
 import {
@@ -24,6 +25,8 @@ import {
   type BodyRoot,
   type CapabilitiesObject,
   type ChannelCloseResult,
+  type ChannelConfigureParams,
+  type ChannelConfigureResult,
   type ChannelNode,
   type ChannelOpenParams,
   type ChannelOpenResult,
@@ -40,6 +43,7 @@ import {
   type GetBinaryResult,
   type MetaMap,
   type MethodDecl,
+  type MountSummary,
   type NodeInvokeResult,
   type NodeKind,
   type NodeLoadChildrenParams,
@@ -47,10 +51,22 @@ import {
   type NodeOrBodyRoot,
   type NodeState,
   type Path,
+  type PriorNode,
   type PropertyMap,
+  type ProtocolMap,
+  type PutBinaryParams,
+  type PutBinaryResult,
+  type SiblingDescriptor,
+  type TreeListMountsParams,
+  type TreeListMountsResult,
   type TreeQueryMatch,
   type TreeQueryParams,
   type TreeQueryResult,
+  type TreeSiblingsParams,
+  type TreeSiblingsResult,
+  type TreeType,
+  type TreeUnmountParams,
+  type TreeUnmountResult,
 } from "../core/types.js";
 import {
   validateMountContainment,
@@ -60,9 +76,14 @@ import type { ServerSessionContext } from "./data-plane.js";
 import type { TreeStore } from "./tree-store.js";
 
 export interface ServerMountOptions {
+  mountId?: string;
+  mode?: "pull" | "push";
   anchorPath: Path;
   client: AepClient;
   sourcePath?: Path;
+  treeType?: TreeType;
+  protocols?: ProtocolMap;
+  replace?: boolean;
   anchorNode?: {
     kind: Exclude<NodeKind, "channel">;
     type?: string;
@@ -76,7 +97,9 @@ export interface ServerMountOptions {
   timeoutMs?: number;
   mountKey?: string;
   hopOrigins?: string[];
+  priorNodes?: PriorNode[];
   allowElevation?: boolean;
+  isolateUids?: boolean;
   stripMetaPrefixes?: string[];
   authPropagation?: {
     strategy: "none" | "static" | "token-exchange" | "passthrough";
@@ -88,13 +111,17 @@ export interface ServerMountOptions {
 
 export interface ServerMountHostCallbacks {
   getCapabilities(): CapabilitiesObject;
+  getProtocols(): ProtocolMap;
   getOriginId(): string;
   broadcastNotification(method: string, params: unknown): Promise<void>;
   onMountHeadsChanged(): Promise<void>;
 }
 
 interface MountedProviderEntry {
+  mountId: string;
   mountKey: string;
+  mode: "pull" | "push";
+  status: "healthy" | "degraded" | "unavailable";
   anchorPath: Path;
   sourcePath: Path;
   client: AepClient;
@@ -103,7 +130,10 @@ interface MountedProviderEntry {
   hydrated: boolean;
   timeoutMs: number;
   allowElevation: boolean;
+  isolateUids: boolean;
   stripMetaPrefixes?: string[];
+  treeType?: TreeType;
+  protocols: ProtocolMap;
   downstreamOrigins: string[];
   vocabularies: string[];
   unsubscribers: Array<() => void>;
@@ -188,6 +218,7 @@ export class ServerMountManager {
   private readonly host: ServerMountHostCallbacks;
   private readonly mountsByAnchor = new Map<Path, MountedProviderEntry>();
   private readonly mountsByKey = new Map<string, MountedProviderEntry>();
+  private readonly mountsById = new Map<string, MountedProviderEntry>();
   private readonly proxySubscriptions = new Map<string, ProxySubscription>();
 
   constructor(treeStore: TreeStore, host: ServerMountHostCallbacks) {
@@ -197,6 +228,10 @@ export class ServerMountManager {
 
   hasMounts(): boolean {
     return this.mountsByAnchor.size > 0;
+  }
+
+  getMountCount(): number {
+    return this.mountsByAnchor.size;
   }
 
   getMountedOriginIds(): string[] {
@@ -228,16 +263,31 @@ export class ServerMountManager {
     return undefined;
   }
 
+  findMountByIdOrSibling(idOrKey: string): MountedProviderEntry | undefined {
+    return (
+      this.mountsById.get(idOrKey) ??
+      this.mountsByKey.get(idOrKey) ??
+      [...this.mountsByAnchor.values()].find((m) => splitParentPath(m.anchorPath).id === idOrKey)
+    );
+  }
+
   isMountedRoot(path: Path): boolean {
     return this.mountsByAnchor.has(path);
   }
 
-  async mount(options: ServerMountOptions): Promise<{ anchorPath: Path; mountKey: string }> {
+  getClientForMount(mount: MountedProviderEntry): AepClient {
+    return mount.client;
+  }
+
+  async mount(
+    options: ServerMountOptions,
+  ): Promise<{ mountId: string; anchorPath: Path; mountKey: string; protocols: ProtocolMap }> {
     const capabilities = this.host.getCapabilities();
-    if (!capabilities.passthrough?.enabled) {
+    const hostProtocols = this.host.getProtocols();
+    if (!hostProtocols["aep-mesh"]) {
       throw new AepError(
-        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        "Passthrough mounting is disabled on this server",
+        AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL,
+        'Mounting requires "aep-mesh" sub-protocol',
       );
     }
     if (!isValidPath(options.anchorPath) || options.anchorPath === "/") {
@@ -255,33 +305,62 @@ export class ServerMountManager {
       );
     }
 
+    if (this.mountsByAnchor.has(options.anchorPath)) {
+      if (!options.replace) {
+        throw new AepError(
+          AEP_ERROR_CODES.MOUNT_ALREADY_EXISTS,
+          `Mount already exists at "${options.anchorPath}"`,
+        );
+      }
+      await this.unmount({ anchorPath: options.anchorPath });
+    }
+
     for (const existingAnchor of this.mountsByAnchor.keys()) {
       if (
         isPathWithin(options.anchorPath, existingAnchor) ||
         isPathWithin(existingAnchor, options.anchorPath)
       ) {
         throw new AepError(
-          AEP_ERROR_CODES.INVALID_MESSAGE,
+          AEP_ERROR_CODES.MOUNT_ALREADY_EXISTS,
           `Mount anchor "${options.anchorPath}" conflicts with existing mount "${existingAnchor}"`,
         );
       }
     }
 
     const timeoutMs = options.timeoutMs ?? DEFAULT_MOUNT_TIMEOUT_MS;
-    const mountKey = options.mountKey ?? `m-${this.mountsByKey.size + 1}-${randomUUID().slice(0, 8)}`;
+    const mountId =
+      options.mountId ??
+      options.mountKey ??
+      `mnt-${this.mountsByKey.size + 1}-${randomUUID().slice(0, 6)}`;
+    const mountKey = options.mountKey ?? mountId;
     if (this.mountsByKey.has(mountKey)) {
       throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, `Duplicate mountKey "${mountKey}"`);
     }
 
+    const hostOriginId = this.host.getOriginId();
+    if (options.priorNodes?.some((h) => h.hopId === hostOriginId || h.providerId === hostOriginId)) {
+      throw new AepError(
+        AEP_ERROR_CODES.MOUNT_CYCLE,
+        `Cyclic passthrough mount detected for origin "${hostOriginId}" in priorNodes`,
+      );
+    }
+
     const client = options.client;
     if (!client.isInitialized) {
+      const forwardedPriorNodes: PriorNode[] = [
+        ...(options.priorNodes ?? []),
+        {
+          hopId: hostOriginId,
+          providerId: hostOriginId,
+          anchorPath: options.anchorPath,
+        },
+      ];
       await withMountTimeout({ timeoutMs, anchorPath: options.anchorPath }, () =>
-        client.initialize(),
+        client.initialize({ priorNodes: forwardedPriorNodes }),
       );
     }
 
     const downstreamHead = client.head;
-    const hostOriginId = this.host.getOriginId();
     const rawOriginId = downstreamHead[HEAD_KEYS.ORIGIN_ID];
     const downstreamOrigin = typeof rawOriginId === "string" ? rawOriginId : undefined;
     const downstreamMountOriginsRaw = downstreamHead[HEAD_KEYS.MOUNT_ORIGINS];
@@ -303,6 +382,12 @@ export class ServerMountManager {
         `Cyclic passthrough mount detected for origin "${hostOriginId}" at "${options.anchorPath}"`,
       );
     }
+
+    // Diamond DAG detection: if same downstream origin already mounted elsewhere, isolate UIDs
+    const alreadyMountedOrigin =
+      downstreamOrigin !== undefined &&
+      [...this.mountsByAnchor.values()].some((m) => m.downstreamOrigins.includes(downstreamOrigin));
+    const isolateUids = options.isolateUids ?? alreadyMountedOrigin;
 
     const existingAnchor = this.treeStore.findNodeInternal(options.anchorPath);
     let anchorKind: NodeKind;
@@ -343,19 +428,6 @@ export class ServerMountManager {
       );
     }
 
-    if (
-      sourcePath === "/" &&
-      anchorKind !== "ou" &&
-      anchorKind !== "interface" &&
-      anchorKind !== "component" &&
-      anchorKind !== "api"
-    ) {
-      throw new AepError(
-        AEP_ERROR_CODES.INVALID_MESSAGE,
-        `Unsupported anchor node kind "${String(anchorKind)}" at "${options.anchorPath}"`,
-      );
-    }
-
     let initialSubtree: NodeOrBodyRoot | undefined;
     if (!options.lazy) {
       const treeRes = await withMountTimeout({ timeoutMs, anchorPath: options.anchorPath }, () =>
@@ -383,9 +455,27 @@ export class ServerMountManager {
       ? vocabRaw.filter((v): v is string => typeof v === "string")
       : [];
 
+    const mountedProtocols: ProtocolMap =
+      options.protocols ??
+      (client.protocols && Object.keys(client.protocols).length > 0
+        ? structuredClone(client.protocols)
+        : (downstreamHead[HEAD_KEYS.PROTOCOLS] as ProtocolMap | undefined) ?? {
+            "aep-core": { version: client.protocolVersion, features: [] },
+          });
+
+    const treeType: TreeType | undefined =
+      options.treeType ??
+      (typeof downstreamHead[HEAD_KEYS.TREE_TYPE] === "string"
+        ? (downstreamHead[HEAD_KEYS.TREE_TYPE] as string)
+        : undefined);
+
     const mountMetaValue: AepValue = {
+      mountId,
       providerId: mountKey,
-      status: "connected",
+      mode: options.mode ?? "pull",
+      status: "healthy",
+      protocols: mountedProtocols as unknown as AepValue,
+      ...(treeType !== undefined ? { treeType } : {}),
       ...(client.serverInfo ? { serverInfo: client.serverInfo as unknown as AepValue } : {}),
     };
 
@@ -393,17 +483,6 @@ export class ServerMountManager {
     if (!existingAnchor) {
       if (sourcePath === "/") {
         const baseKind = options.anchorNode?.kind ?? "ou";
-        if (
-          baseKind !== "ou" &&
-          baseKind !== "interface" &&
-          baseKind !== "component" &&
-          baseKind !== "api"
-        ) {
-          throw new AepError(
-            AEP_ERROR_CODES.INVALID_MESSAGE,
-            `Unsupported anchor node kind "${String(baseKind)}" at "${options.anchorPath}"`,
-          );
-        }
         const newAnchor = {
           id: anchorId,
           kind: baseKind,
@@ -460,6 +539,7 @@ export class ServerMountManager {
                 id: anchorId,
                 kind: "channel",
                 ...(mergedType !== undefined ? { type: mergedType } : {}),
+                ...(initialSubtree.locality !== undefined ? { locality: initialSubtree.locality } : {}),
                 ...(mergedProperties !== undefined ? { properties: mergedProperties } : {}),
                 ...(mergedState !== undefined ? { state: mergedState } : {}),
                 ...(mergedMethods !== undefined ? { methods: structuredClone(mergedMethods) } : {}),
@@ -468,6 +548,9 @@ export class ServerMountManager {
                 mediaType: initialSubtree.mediaType,
                 direction: initialSubtree.direction,
                 deliveryMode: initialSubtree.deliveryMode,
+                ...(initialSubtree.payloadMode !== undefined
+                  ? { payloadMode: initialSubtree.payloadMode }
+                  : {}),
                 ...(initialSubtree.streamRef !== undefined
                   ? { streamRef: structuredClone(initialSubtree.streamRef) }
                   : {}),
@@ -476,6 +559,7 @@ export class ServerMountManager {
                 id: anchorId,
                 kind: initialSubtree.kind,
                 ...(mergedType !== undefined ? { type: mergedType } : {}),
+                ...(initialSubtree.locality !== undefined ? { locality: initialSubtree.locality } : {}),
                 ...(mergedProperties !== undefined ? { properties: mergedProperties } : {}),
                 ...(mergedState !== undefined ? { state: mergedState } : {}),
                 ...(mergedMethods !== undefined ? { methods: structuredClone(mergedMethods) } : {}),
@@ -533,7 +617,10 @@ export class ServerMountManager {
     }
 
     const entry: MountedProviderEntry = {
+      mountId,
       mountKey,
+      mode: options.mode ?? "pull",
+      status: "healthy",
       anchorPath: options.anchorPath,
       sourcePath,
       client,
@@ -542,7 +629,10 @@ export class ServerMountManager {
       hydrated: !options.lazy,
       timeoutMs,
       allowElevation: Boolean(options.allowElevation),
+      isolateUids,
       ...(options.stripMetaPrefixes ? { stripMetaPrefixes: [...options.stripMetaPrefixes] } : {}),
+      ...(treeType !== undefined ? { treeType } : {}),
+      protocols: mountedProtocols,
       downstreamOrigins: [...combinedOrigins],
       vocabularies,
       unsubscribers: [],
@@ -551,8 +641,17 @@ export class ServerMountManager {
     this.attachDownstreamListeners(entry);
     this.mountsByAnchor.set(options.anchorPath, entry);
     this.mountsByKey.set(mountKey, entry);
+    this.mountsById.set(mountId, entry);
 
     await this.host.onMountHeadsChanged();
+
+    await this.host.broadcastNotification("mount.attached", {
+      mountId,
+      anchorPath: options.anchorPath,
+      mode: entry.mode,
+      ...(treeType !== undefined ? { treeType } : {}),
+      protocols: mountedProtocols,
+    });
 
     if (createdAnchor) {
       const hydratedAnchor = await this.getNodeOrTreeFromMount(entry, options.anchorPath);
@@ -562,13 +661,11 @@ export class ServerMountManager {
       });
     } else if (initialSubtree && initialSubtree.kind === "body") {
       for (const child of initialSubtree.children) {
-        const rewritten = rewriteNodeForUpstream(
-          child,
-          "/",
-          options.anchorPath,
-          entry.mountKey,
-          entry.stripMetaPrefixes,
-        );
+        const rewritten = rewriteNodeForUpstream(child, "/", options.anchorPath, entry.mountKey, {
+          stripMetaPrefixes: entry.stripMetaPrefixes,
+          isolateUid: entry.isolateUids,
+          originPath: `/${child.id}`,
+        });
         await this.host.broadcastNotification("node.added", {
           parentPath: options.anchorPath,
           node: rewritten,
@@ -576,17 +673,39 @@ export class ServerMountManager {
       }
     }
 
-    return { anchorPath: options.anchorPath, mountKey };
+    return {
+      mountId,
+      anchorPath: options.anchorPath,
+      mountKey,
+      protocols: mountedProtocols,
+    };
   }
 
-  async unmount(anchorPath: Path): Promise<void> {
-    const entry = this.mountsByAnchor.get(anchorPath);
+  async unmount(
+    anchorPathOrParams: Path | TreeUnmountParams,
+    reason?: string,
+  ): Promise<TreeUnmountResult> {
+    const params: TreeUnmountParams =
+      typeof anchorPathOrParams === "string"
+        ? { anchorPath: anchorPathOrParams }
+        : anchorPathOrParams;
+
+    let entry: MountedProviderEntry | undefined;
+    if (params.anchorPath) {
+      entry = this.mountsByAnchor.get(params.anchorPath);
+    } else if (params.mountId) {
+      entry = this.mountsById.get(params.mountId) ?? this.mountsByKey.get(params.mountId);
+    }
     if (!entry) {
-      throw new AepError(AEP_ERROR_CODES.NODE_NOT_FOUND, `No mount found at "${anchorPath}"`);
+      throw new AepError(
+        AEP_ERROR_CODES.MOUNT_NOT_FOUND,
+        `No mount found for "${params.mountId ?? params.anchorPath}"`,
+      );
     }
 
-    this.mountsByAnchor.delete(anchorPath);
+    this.mountsByAnchor.delete(entry.anchorPath);
     this.mountsByKey.delete(entry.mountKey);
+    this.mountsById.delete(entry.mountId);
 
     for (const unsub of entry.unsubscribers) {
       unsub();
@@ -600,12 +719,12 @@ export class ServerMountManager {
     }
 
     if (entry.createdAnchor) {
-      if (this.treeStore.findNodeInternal(anchorPath)) {
-        this.treeStore.removeNode(anchorPath);
-        await this.host.broadcastNotification("node.removed", { path: anchorPath });
+      if (this.treeStore.findNodeInternal(entry.anchorPath)) {
+        this.treeStore.removeNode(entry.anchorPath);
+        await this.host.broadcastNotification("node.removed", { path: entry.anchorPath });
       }
-    } else if (this.treeStore.findNodeInternal(anchorPath)) {
-      const updated = this.treeStore.updateNode(anchorPath, (prev) => {
+    } else if (this.treeStore.findNodeInternal(entry.anchorPath)) {
+      const updated = this.treeStore.updateNode(entry.anchorPath, (prev) => {
         const nextMeta = prev.meta ? { ...prev.meta } : undefined;
         if (nextMeta) {
           delete nextMeta[META_KEYS.MOUNT];
@@ -615,10 +734,71 @@ export class ServerMountManager {
           ...(nextMeta && Object.keys(nextMeta).length > 0 ? { meta: nextMeta } : { meta: undefined }),
         };
       });
-      await this.host.broadcastNotification("node.updated", { path: anchorPath, node: updated });
+      await this.host.broadcastNotification("node.updated", { path: entry.anchorPath, node: updated });
     }
 
+    await this.host.broadcastNotification("mount.detached", {
+      mountId: entry.mountId,
+      anchorPath: entry.anchorPath,
+      ...(reason !== undefined ? { reason } : {}),
+    });
+
     await this.host.onMountHeadsChanged();
+    return {
+      unmounted: true,
+      mountId: entry.mountId,
+      anchorPath: entry.anchorPath,
+    };
+  }
+
+  listMounts(params?: TreeListMountsParams): TreeListMountsResult {
+    const rootPath = params?.rootPath ?? "/";
+    parsePath(rootPath);
+    const mounts: MountSummary[] = [];
+    for (const entry of this.mountsByAnchor.values()) {
+      if (!isPathWithin(entry.anchorPath, rootPath)) {
+        continue;
+      }
+      mounts.push({
+        mountId: entry.mountId,
+        anchorPath: entry.anchorPath,
+        remotePath: entry.sourcePath,
+        mode: entry.mode,
+        status: entry.status,
+        ...(entry.treeType !== undefined ? { treeType: entry.treeType } : {}),
+        protocols: structuredClone(entry.protocols),
+      });
+    }
+    return { mounts };
+  }
+
+  getSiblings(params?: TreeSiblingsParams): TreeSiblingsResult {
+    const excludeAnchor = params?.path;
+    const siblings: SiblingDescriptor[] = [];
+    for (const entry of this.mountsByAnchor.values()) {
+      if (excludeAnchor && isPathWithin(excludeAnchor, entry.anchorPath)) {
+        continue;
+      }
+      if (params?.hasProtocol && !entry.protocols[params.hasProtocol]) {
+        continue;
+      }
+      if (params?.types && params.types.length > 0) {
+        const anchorNode = this.treeStore.findNodeInternal(entry.anchorPath);
+        const typeCandidate = anchorNode?.type ?? entry.treeType;
+        if (!params.types.some((pat) => matchesTypePattern(typeCandidate, pat))) {
+          continue;
+        }
+      }
+      const anchorSeg = splitParentPath(entry.anchorPath).id;
+      siblings.push({
+        siblingId: anchorSeg,
+        anchorPath: entry.anchorPath,
+        ...(entry.treeType !== undefined ? { treeType: entry.treeType } : {}),
+        protocols: structuredClone(entry.protocols),
+        peerConnectSupported: Boolean(this.host.getProtocols()["aep-mesh"]?.features.includes("brokeredPeer")),
+      });
+    }
+    return { siblings };
   }
 
   async closeAll(): Promise<void> {
@@ -630,6 +810,7 @@ export class ServerMountManager {
     }
     this.mountsByAnchor.clear();
     this.mountsByKey.clear();
+    this.mountsById.clear();
     for (const sub of [...this.proxySubscriptions.values()]) {
       await this.closeProxySubscription(sub, "Server closing", false);
     }
@@ -653,13 +834,11 @@ export class ServerMountManager {
         if (!parentPath) {
           return;
         }
-        const node = rewriteNodeForUpstream(
-          ev.node,
-          entry.sourcePath,
-          entry.anchorPath,
-          entry.mountKey,
-          entry.stripMetaPrefixes,
-        );
+        const node = rewriteNodeForUpstream(ev.node, entry.sourcePath, entry.anchorPath, entry.mountKey, {
+          stripMetaPrefixes: entry.stripMetaPrefixes,
+          isolateUid: entry.isolateUids,
+          originPath: ev.parentPath === "/" ? `/${ev.node.id}` : `${ev.parentPath}/${ev.node.id}`,
+        });
         void this.host.broadcastNotification("node.added", {
           parentPath,
           node,
@@ -677,13 +856,11 @@ export class ServerMountManager {
         if (!path) {
           return;
         }
-        const node = rewriteNodeForUpstream(
-          ev.node,
-          entry.sourcePath,
-          entry.anchorPath,
-          entry.mountKey,
-          entry.stripMetaPrefixes,
-        );
+        const node = rewriteNodeForUpstream(ev.node, entry.sourcePath, entry.anchorPath, entry.mountKey, {
+          stripMetaPrefixes: entry.stripMetaPrefixes,
+          isolateUid: entry.isolateUids,
+          originPath: ev.path,
+        });
         if (ev.path === entry.sourcePath && entry.sourcePath !== "/") {
           node.id = splitParentPath(entry.anchorPath).id;
         }
@@ -710,18 +887,16 @@ export class ServerMountManager {
           }
         }
         const rewrittenNode = ev.node
-          ? rewriteNodeForUpstream(
-              ev.node,
-              entry.sourcePath,
-              entry.anchorPath,
-              entry.mountKey,
-              entry.stripMetaPrefixes,
-            )
+          ? rewriteNodeForUpstream(ev.node, entry.sourcePath, entry.anchorPath, entry.mountKey, {
+              stripMetaPrefixes: entry.stripMetaPrefixes,
+              isolateUid: entry.isolateUids,
+              originPath: ev.toPath,
+            })
           : undefined;
         void this.host.broadcastNotification("node.moved", {
           fromPath,
           toPath,
-          ...(ev.uid !== undefined ? { uid: ev.uid } : {}),
+          ...(ev.uid !== undefined ? { uid: entry.isolateUids ? toUpstreamRefId(entry.mountKey, ev.uid) : ev.uid } : {}),
           ...(rewrittenNode !== undefined ? { node: rewrittenNode } : {}),
           ...(ev.index !== undefined ? { index: ev.index } : {}),
         });
@@ -762,6 +937,7 @@ export class ServerMountManager {
 
     entry.unsubscribers.push(
       entry.client.onClose(() => {
+        entry.status = "unavailable";
         if (this.treeStore.findNodeInternal(entry.anchorPath)) {
           try {
             this.treeStore.updateNode(entry.anchorPath, (prev) => ({
@@ -769,7 +945,9 @@ export class ServerMountManager {
               meta: {
                 ...(prev.meta ?? {}),
                 [META_KEYS.MOUNT]: {
+                  mountId: entry.mountId,
                   providerId: entry.mountKey,
+                  mode: entry.mode,
                   status: "unavailable",
                 },
               },
@@ -778,6 +956,11 @@ export class ServerMountManager {
             // Ignore metadata update errors on teardown
           }
         }
+        void this.host.broadcastNotification("mount.statusChanged", {
+          mountId: entry.mountId,
+          anchorPath: entry.anchorPath,
+          status: "unavailable",
+        });
         for (const sub of [...this.proxySubscriptions.values()]) {
           if (sub.mount === entry) {
             void this.closeProxySubscription(sub, "Mounted provider disconnected", true);
@@ -818,13 +1001,11 @@ export class ServerMountManager {
         );
       }
       const rewrittenChildren = res.node.children.map((child) =>
-        rewriteNodeForUpstream(
-          child,
-          "/",
-          mount.anchorPath,
-          mount.mountKey,
-          mount.stripMetaPrefixes,
-        ),
+        rewriteNodeForUpstream(child, "/", mount.anchorPath, mount.mountKey, {
+          stripMetaPrefixes: mount.stripMetaPrefixes,
+          isolateUid: mount.isolateUids,
+          originPath: `/${child.id}`,
+        }),
       );
       return {
         ...(localAnchor as Exclude<AepNode, ChannelNode>),
@@ -851,7 +1032,11 @@ export class ServerMountManager {
       mount.sourcePath,
       mount.anchorPath,
       mount.mountKey,
-      mount.stripMetaPrefixes,
+      {
+        stripMetaPrefixes: mount.stripMetaPrefixes,
+        isolateUid: mount.isolateUids,
+        originPath: downstreamPath,
+      },
     );
     if (upstreamPath === mount.anchorPath && mount.sourcePath !== "/") {
       rewritten.id = splitParentPath(mount.anchorPath).id;
@@ -886,12 +1071,15 @@ export class ServerMountManager {
         try {
           return await this.getNodeOrTreeFromMount(mount, nodePath, remainingDepth);
         } catch {
+          mount.status = "unavailable";
           return {
             ...node,
             meta: {
               ...(node.meta ?? {}),
               [META_KEYS.MOUNT]: {
+                mountId: mount.mountId,
                 providerId: mount.mountKey,
+                mode: mount.mode,
                 status: "unavailable",
               },
             },
@@ -968,7 +1156,11 @@ export class ServerMountManager {
           directMount.sourcePath,
           directMount.anchorPath,
           directMount.mountKey,
-          directMount.stripMetaPrefixes,
+          {
+            stripMetaPrefixes: directMount.stripMetaPrefixes,
+            isolateUid: directMount.isolateUids,
+            originPath: m.path,
+          },
         ),
         depth: m.depth,
       }));
@@ -980,7 +1172,7 @@ export class ServerMountManager {
     }
 
     const localTarget = this.treeStore.getTree(rootPath);
-    let localMatches = querySubtree(localTarget, rootPath, params);
+    let localMatches = querySubtree(localTarget, rootPath, params, this.host.getProtocols());
 
     const nonRootMountsWithSourceNode = new Set<Path>();
     for (const mount of this.mountsByAnchor.values()) {
@@ -1028,7 +1220,11 @@ export class ServerMountManager {
             mount.sourcePath,
             mount.anchorPath,
             mount.mountKey,
-            mount.stripMetaPrefixes,
+            {
+              stripMetaPrefixes: mount.stripMetaPrefixes,
+              isolateUid: mount.isolateUids,
+              originPath: m.path,
+            },
           );
           if (m.path === mount.sourcePath && mount.sourcePath !== "/") {
             rewritten.id = splitParentPath(mount.anchorPath).id;
@@ -1066,13 +1262,11 @@ export class ServerMountManager {
         throw new AepError(AEP_ERROR_CODES.INVALID_MESSAGE, "Expected BodyRoot from mounted '/'");
       }
       const rewritten = treeRes.node.children.map((child) =>
-        rewriteNodeForUpstream(
-          child,
-          "/",
-          mount.anchorPath,
-          mount.mountKey,
-          mount.stripMetaPrefixes,
-        ),
+        rewriteNodeForUpstream(child, "/", mount.anchorPath, mount.mountKey, {
+          stripMetaPrefixes: mount.stripMetaPrefixes,
+          isolateUid: mount.isolateUids,
+          originPath: `/${child.id}`,
+        }),
       );
       let offset = 0;
       if (params.cursor !== undefined) {
@@ -1109,13 +1303,11 @@ export class ServerMountManager {
     return {
       path: params.path!,
       children: res.children.map((child) =>
-        rewriteNodeForUpstream(
-          child,
-          mount.sourcePath,
-          mount.anchorPath,
-          mount.mountKey,
-          mount.stripMetaPrefixes,
-        ),
+        rewriteNodeForUpstream(child, mount.sourcePath, mount.anchorPath, mount.mountKey, {
+          stripMetaPrefixes: mount.stripMetaPrefixes,
+          isolateUid: mount.isolateUids,
+          originPath: downstreamPath === "/" ? `/${child.id}` : `${downstreamPath}/${child.id}`,
+        }),
       ),
       ...(res.hasMore !== undefined ? { hasMore: res.hasMore } : {}),
       ...(res.nextCursor !== undefined ? { nextCursor: res.nextCursor } : {}),
@@ -1219,11 +1411,10 @@ export class ServerMountManager {
       const res = await withMountTimeout(mount, () =>
         mount.client.render({
           path: downstreamPath,
-          mode: params.mode,
           ...(mount.allowElevation && params.grantId !== undefined
             ? { grantId: params.grantId }
             : {}),
-          ...(params.params !== undefined ? { params: params.params } : {}),
+          ...(params.settings !== undefined ? { settings: params.settings } : {}),
         }),
       );
       let rebasedMap: Record<string, Path> | undefined;
@@ -1263,7 +1454,28 @@ export class ServerMountManager {
   }
 
   async getBinary(params: GetBinaryParams): Promise<GetBinaryResult> {
-    const parsed = parseUpstreamRefId(params.refId);
+    if (params.path) {
+      const mount = this.findMountForPath(params.path);
+      if (mount) {
+        const downstreamPath = rebasePath(params.path, mount.anchorPath, mount.sourcePath)!;
+        const res = await withMountTimeout(mount, () =>
+          mount.client.getBinary({
+            path: downstreamPath,
+            ...(params.followMoves !== undefined ? { followMoves: params.followMoves } : {}),
+            ...(params.params !== undefined ? { params: params.params } : {}),
+          }),
+        );
+        return {
+          reference: {
+            ...res.reference,
+            refId: toUpstreamRefId(mount.mountKey, res.reference.refId),
+          },
+          data: res.data,
+        };
+      }
+    }
+
+    const parsed = params.refId ? parseUpstreamRefId(params.refId) : null;
     if (!parsed) {
       throw new AepError(AEP_ERROR_CODES.BINARY_NOT_FOUND, `BinaryRef "${params.refId}" not found`);
     }
@@ -1281,6 +1493,47 @@ export class ServerMountManager {
       },
       data: res.data,
     };
+  }
+
+  async putBinary(mount: MountedProviderEntry, params: PutBinaryParams): Promise<PutBinaryResult> {
+    const downstreamPath = rebasePath(params.path, mount.anchorPath, mount.sourcePath);
+    if (!downstreamPath) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PATH, `Path "${params.path}" outside mount`);
+    }
+    const res = await withMountTimeout(mount, () =>
+      mount.client.putBinary({
+        ...params,
+        path: downstreamPath,
+        ...(mount.allowElevation && params.grantId !== undefined
+          ? { grantId: params.grantId }
+          : {}),
+      }),
+    );
+    return {
+      ...res,
+      path: params.path,
+      reference: {
+        ...res.reference,
+        refId: toUpstreamRefId(mount.mountKey, res.reference.refId),
+      },
+    };
+  }
+
+  async configureChannel(
+    mount: MountedProviderEntry,
+    params: ChannelConfigureParams,
+  ): Promise<ChannelConfigureResult> {
+    const downstreamPath = params.path
+      ? rebasePath(params.path, mount.anchorPath, mount.sourcePath) ?? undefined
+      : undefined;
+    return await withMountTimeout(mount, () =>
+      mount.client.configureChannel({
+        ...(params.subscriptionId !== undefined ? { subscriptionId: params.subscriptionId } : {}),
+        ...(downstreamPath !== undefined ? { path: downstreamPath } : {}),
+        ...(params.uid !== undefined ? { uid: params.uid } : {}),
+        params: params.params,
+      }),
+    );
   }
 
   resolveMountedChannelTarget(

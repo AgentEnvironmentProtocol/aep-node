@@ -26,12 +26,12 @@ function buildTransportTestServer(): AepServer {
         {
           id: "ui",
           kind: "interface",
-          type: "window",
+          type: "ui/window",
           children: [
             {
               id: "screen",
               kind: "view",
-              type: "image",
+              type: "view/image",
               properties: {
                 mediaType: "application/octet-stream",
                 temporalMode: "static",
@@ -80,7 +80,7 @@ async function verifyRoundTrip(client: AepClient, expectedLarge = false): Promis
 
   const screen = await client.getNode("/device/ui/screen");
   assert.equal(screen.node.kind, "view");
-  assert.equal(screen.node.type, "image");
+  assert.equal(screen.node.type, "view/image");
   assert.equal(screen.node.properties?.["title"], "Device Frame");
   assert.equal(screen.node.properties?.["temporalMode"], "static");
   assert.deepEqual(screen.node.state?.binaryRef, {
@@ -118,7 +118,7 @@ describe("Transports and Codecs", () => {
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.PARSE_ERROR,
     );
     assert.throws(
-      () => jsonCodec.decode(JSON.stringify({ protocolVersion: "1.0.0-beta.0", kind: "weird" })),
+      () => jsonCodec.decode(JSON.stringify({ protocolVersion: "0.2.0-beta.0", kind: "weird" })),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
     );
 

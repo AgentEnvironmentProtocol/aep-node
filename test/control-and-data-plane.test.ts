@@ -10,13 +10,13 @@ function buildRichBody(): BodyChild[] {
     {
       id: "workstation",
       kind: "ou",
-      type: "desktop.host",
+      type: "desktop/host",
       properties: { description: "Primary developer workstation" },
       children: [
         {
           id: "sys-audio",
           kind: "channel",
-          type: "desktop.audio",
+          type: "desktop/audio",
           mediaType: "audio/opus",
           direction: "sense",
           deliveryMode: "stream",
@@ -25,7 +25,7 @@ function buildRichBody(): BodyChild[] {
         {
           id: "blackbox",
           kind: "channel",
-          type: "robotics.imu",
+          type: "robotics/imu",
           mediaType: "application/x-telemetry",
           direction: "sense",
           deliveryMode: "stream+seek",
@@ -38,7 +38,7 @@ function buildRichBody(): BodyChild[] {
         {
           id: "motor",
           kind: "channel",
-          type: "robotics.joint",
+          type: "robotics/joint",
           mediaType: "application/x-joints",
           direction: "act",
           deliveryMode: "stream",
@@ -47,7 +47,7 @@ function buildRichBody(): BodyChild[] {
         {
           id: "ide",
           kind: "interface",
-          type: "window",
+          type: "ui/window",
           properties: {
             title: "IDE Workspace",
             description: "Code editor window",
@@ -58,7 +58,7 @@ function buildRichBody(): BodyChild[] {
             {
               id: "title",
               kind: "view",
-              type: "desktop.label",
+              type: "desktop/label",
               properties: {
                 mediaType: "text/plain",
                 temporalMode: "dynamic",
@@ -71,7 +71,7 @@ function buildRichBody(): BodyChild[] {
             {
               id: "editor",
               kind: "editable",
-              type: "textArea",
+              type: "input/textarea",
               properties: {
                 mediaType: "text/plain",
                 label: "Code Editor",
@@ -98,8 +98,8 @@ function buildRichBody(): BodyChild[] {
             },
             {
               id: "metrics-table",
-              kind: "structure",
-              type: "table",
+              kind: "data",
+              type: "data/table",
             },
           ],
         },
@@ -111,7 +111,7 @@ function buildRichBody(): BodyChild[] {
 describe("Control Plane and Data Plane", () => {
   it("enforces session lifecycle, version, and auth mode checks", async () => {
     const server = new AepServer({
-      capabilities: "aep-core-static",
+      capabilities: "aep-minimal",
       security: { allowedModes: ["unauthenticated"] },
     });
 
@@ -134,11 +134,11 @@ describe("Control Plane and Data Plane", () => {
     await server.close();
   });
 
-  it("enforces aep-core-static capability boundaries", async () => {
+  it("enforces aep-minimal profile boundaries and binary byte-range slicing under aep-storage", async () => {
     assert.throws(
       () =>
         new AepServer({
-          capabilities: "aep-core-static",
+          capabilities: "aep-minimal",
           body: [
             {
               id: "cam",
@@ -152,54 +152,53 @@ describe("Control Plane and Data Plane", () => {
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
     );
 
-    const server = new AepServer({ capabilities: "aep-core-static" });
-    server.registerBinary(
-      { refId: "shot-1", mediaType: "image/png" },
-      (params) => {
-        const tag = params?.region ? `${params.region.width}x${params.region.height}` : "full";
-        return new TextEncoder().encode(`png:${tag}`);
-      },
-    );
-
+    const minServer = new AepServer({ capabilities: "aep-minimal" });
     const [ct, st] = createMemoryTransportPair();
-    server.accept(st);
-    const client = await AepClient.connect(ct, { capabilities: "aep-core-static" });
+    minServer.accept(st);
+    const client = await AepClient.connect(ct, { capabilities: "aep-minimal" });
 
-    assert.equal(client.capabilities?.profile, "aep-core-static");
-    assert.deepEqual(client.capabilities?.nodeKinds, [
-      "ou",
-      "interface",
-      "api",
-      "endpoint",
-      "structure",
-      "component",
-      "document",
-      "view",
-      "editable",
-      "control",
-    ]);
+    assert.equal(client.capabilities?.profile, "aep-minimal");
+    assert.deepEqual(client.capabilities?.nodeKinds, ["ou", "api", "endpoint", "data"]);
     assert.equal(client.capabilities?.nodeKinds.includes("channel"), false);
-    const bin = await client.getBinary("shot-1", {
-      region: { x: 10, y: 20, width: 300, height: 200, coordSpace: "pixel" },
-    });
-    assert.equal(new TextDecoder().decode(bin.data), "png:300x200");
+    assert.ok(client.protocols["aep-core"]);
+    assert.equal(client.protocols["aep-stream"], undefined);
 
     await assert.rejects(
       () => client.openChannel({ path: "/anything" }),
-      (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+      (err: unknown) =>
+        err instanceof AepError &&
+        (err.code === AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL ||
+          err.code === AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY),
     );
     await assert.rejects(
       () => client.sampleChannel({ path: "/anything", offset: 0 }),
-      (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+      (err: unknown) =>
+        err instanceof AepError &&
+        (err.code === AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL ||
+          err.code === AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY),
     );
 
     await client.close();
-    await server.close();
+    await minServer.close();
+
+    // Byte-range binary transfer on aep-headless/aep-full with aep-storage enabled
+    const storageServer = new AepServer({ capabilities: "aep-full" });
+    storageServer.registerBinary(
+      { refId: "shot-1", mediaType: "image/png" },
+      new TextEncoder().encode("0123456789"),
+    );
+    const [ct2, st2] = createMemoryTransportPair();
+    storageServer.accept(st2);
+    const storageClient = await AepClient.connect(ct2);
+    const bin = await storageClient.getBinary("shot-1", { offset: 2, length: 4 });
+    assert.equal(new TextDecoder().decode(bin.data), "2345");
+    await storageClient.close();
+    await storageServer.close();
   });
 
   it("supports tree.get maxDepth, tree.query predicates & pagination, node.get, lazy loadChildren, and node.invoke", async () => {
     const server = new AepServer({
-      capabilities: "aep-core-streaming",
+      capabilities: "aep-full",
       body: buildRichBody(),
     });
 
@@ -208,13 +207,13 @@ describe("Control Plane and Data Plane", () => {
         {
           id: "header",
           kind: "structure",
-          type: "heading",
+          type: "doc/heading",
           properties: { level: 1 },
           children: [
             {
               id: "text",
               kind: "view",
-              type: "text",
+              type: "view/text",
               properties: { mediaType: "text/plain", temporalMode: "static" },
               state: { value: "Welcome Header" },
             },
@@ -223,7 +222,7 @@ describe("Control Plane and Data Plane", () => {
         {
           id: "btn",
           kind: "control",
-          type: "button",
+          type: "control/button",
           properties: { label: "Submit" },
           methods: [{ name: "invoke", sideEffects: "write" }],
         },
@@ -273,14 +272,14 @@ describe("Control Plane and Data Plane", () => {
 
     // tree.query predicates: wildcard types, built-in types, properties, state, mediaTypePrefix, textContains
     const wildcardQuery = await client.queryTree({
-      types: ["desktop.*"],
+      types: ["desktop/*"],
       textContains: "main.ts",
     });
     assert.equal(wildcardQuery.totalCount, 1);
     assert.equal(wildcardQuery.matches[0]?.path, "/workstation/ide/title");
 
     const builtInTypeQuery = await client.queryTree({
-      types: ["window", "textArea"],
+      types: ["ui/window", "input/textarea"],
     });
     assert.deepEqual(
       builtInTypeQuery.matches.map((m) => m.path),
@@ -343,15 +342,15 @@ describe("Control Plane and Data Plane", () => {
     assert.equal(loaded.children.length, 2);
     const domHeader = await client.getNode("/workstation/ide/dom-lazy/header");
     assert.equal(domHeader.node.kind, "structure");
-    assert.equal(domHeader.node.type, "heading");
+    assert.equal(domHeader.node.type, "doc/heading");
 
-    // Dynamic server.addNode & node.loadChildren enforce Invariant 9 on tables/rows
+    // Dynamic server.addNode & node.loadChildren enforce Invariant 10 on tables/rows
     await assert.rejects(
       () =>
         server.addNode("/workstation/ide/metrics-table", {
           id: "bad-child",
           kind: "view",
-          type: "text",
+          type: "view/text",
           state: { value: "invalid" },
         }),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
@@ -359,17 +358,17 @@ describe("Control Plane and Data Plane", () => {
 
     const validRow = await server.addNode("/workstation/ide/metrics-table", {
       id: "row-1",
-      kind: "structure",
-      type: "row",
+      kind: "data",
+      type: "data/row",
       hasChildren: true,
     });
-    assert.equal(validRow.type, "row");
+    assert.equal(validRow.type, "data/row");
 
     server.registerChildrenLoader("/workstation/ide/metrics-table/row-1", () => [
       {
         id: "bad-view",
         kind: "view",
-        type: "text",
+        type: "view/text",
       },
     ]);
     await assert.rejects(
@@ -403,7 +402,7 @@ describe("Control Plane and Data Plane", () => {
     await server.addNode("/workstation/ide", {
       id: "badge",
       kind: "view",
-      type: "badge",
+      type: "view/badge",
       properties: { mediaType: "text/plain", temporalMode: "static" },
       state: { value: "v2" },
     });
@@ -543,25 +542,25 @@ describe("Control Plane and Data Plane", () => {
 
   it("supports Scenario 4 composite Video Player Component and Rich Document with embedded fillable Form", async () => {
     const server = new AepServer({
-      capabilities: "aep-core-streaming",
+      capabilities: "aep-full",
       body: [
         {
           id: "training-win",
           kind: "interface",
-          type: "window",
+          type: "ui/window",
           properties: { title: "Operator Training Module" },
           state: { windowState: "normal", focused: true },
           children: [
             {
               id: "main-split",
               kind: "structure",
-              type: "grid",
+              type: "layout/grid",
               properties: { columns: 2 },
               children: [
                 {
                   id: "player",
                   kind: "component",
-                  type: "media.videoPlayer",
+                  type: "media/video-player",
                   state: { playbackState: "paused", positionMs: 0 },
                   methods: [
                     { name: "play", sideEffects: "write" },
@@ -596,7 +595,7 @@ describe("Control Plane and Data Plane", () => {
                     {
                       id: "viewport",
                       kind: "view",
-                      type: "videoSurface",
+                      type: "view/video-surface",
                       state: {
                         channelRef: "/training-win/main-split/player/video-out",
                       },
@@ -604,20 +603,20 @@ describe("Control Plane and Data Plane", () => {
                     {
                       id: "transport",
                       kind: "structure",
-                      type: "stack",
+                      type: "layout/stack",
                       properties: { orientation: "horizontal" },
                       children: [
                         {
                           id: "play-pause",
                           kind: "control",
-                          type: "button",
+                          type: "control/button",
                           properties: { label: "Play" },
                           methods: [{ name: "invoke", sideEffects: "write" }],
                         },
                         {
                           id: "scrub",
                           kind: "editable",
-                          type: "slider",
+                          type: "input/slider",
                           properties: {
                             valueSchema: { type: "number", minimum: 0, maximum: 120000 },
                           },
@@ -627,7 +626,7 @@ describe("Control Plane and Data Plane", () => {
                         {
                           id: "subtitles-toggle",
                           kind: "editable",
-                          type: "checkbox",
+                          type: "input/checkbox",
                           properties: { label: "Captions" },
                           state: { value: true },
                           methods: [
@@ -638,7 +637,7 @@ describe("Control Plane and Data Plane", () => {
                         {
                           id: "timecode",
                           kind: "view",
-                          type: "text",
+                          type: "view/text",
                           properties: { mediaType: "text/plain", temporalMode: "dynamic" },
                           state: { value: "00:00 / 02:00" },
                         },
@@ -654,13 +653,13 @@ describe("Control Plane and Data Plane", () => {
                     {
                       id: "h1",
                       kind: "structure",
-                      type: "heading",
+                      type: "doc/heading",
                       properties: { level: 1 },
                       children: [
                         {
                           id: "title",
                           kind: "view",
-                          type: "text",
+                          type: "view/text",
                           state: { value: "Calibration Checklist" },
                         },
                       ],
@@ -668,18 +667,18 @@ describe("Control Plane and Data Plane", () => {
                     {
                       id: "intro",
                       kind: "structure",
-                      type: "paragraph",
+                      type: "doc/paragraph",
                       children: [
                         {
                           id: "lead",
                           kind: "view",
-                          type: "span",
+                          type: "view/span",
                           state: { value: "Review the telemetry thresholds below, or consult the " },
                         },
                         {
                           id: "ref-link",
                           kind: "control",
-                          type: "link",
+                          type: "control/link",
                           properties: { label: "Reference Manual" },
                           methods: [{ name: "invoke", sideEffects: "read" }],
                         },
@@ -687,48 +686,48 @@ describe("Control Plane and Data Plane", () => {
                     },
                     {
                       id: "metrics",
-                      kind: "structure",
-                      type: "table",
+                      kind: "data",
+                      type: "data/table",
                       children: [
                         {
                           id: "col-param",
-                          kind: "structure",
-                          type: "column",
+                          kind: "data",
+                          type: "data/column",
                           properties: { label: "Parameter" },
                         },
                         {
                           id: "col-limit",
-                          kind: "structure",
-                          type: "column",
+                          kind: "data",
+                          type: "data/column",
                           properties: { label: "Limit" },
                         },
                         {
                           id: "row-1",
-                          kind: "structure",
-                          type: "row",
+                          kind: "data",
+                          type: "data/row",
                           children: [
                             {
                               id: "cell-1a",
-                              kind: "structure",
-                              type: "cell",
+                              kind: "data",
+                              type: "data/cell",
                               children: [
                                 {
                                   id: "v1",
                                   kind: "view",
-                                  type: "text",
+                                  type: "view/text",
                                   state: { value: "Max Torque" },
                                 },
                               ],
                             },
                             {
                               id: "cell-1b",
-                              kind: "structure",
-                              type: "cell",
+                              kind: "data",
+                              type: "data/cell",
                               children: [
                                 {
                                   id: "v2",
                                   kind: "view",
-                                  type: "text",
+                                  type: "view/text",
                                   state: { value: "18.5 Nm" },
                                 },
                               ],
@@ -739,8 +738,8 @@ describe("Control Plane and Data Plane", () => {
                     },
                     {
                       id: "check-form",
-                      kind: "structure",
-                      type: "form",
+                      kind: "data",
+                      type: "data/form",
                       properties: { title: "Verification Check" },
                       state: { valid: false, dirty: false },
                       methods: [
@@ -752,7 +751,7 @@ describe("Control Plane and Data Plane", () => {
                         {
                           id: "answer",
                           kind: "editable",
-                          type: "radioGroup",
+                          type: "input/radio-group",
                           properties: {
                             label: "Confirm calibration step",
                             required: true,
@@ -764,7 +763,7 @@ describe("Control Plane and Data Plane", () => {
                         {
                           id: "notes",
                           kind: "editable",
-                          type: "textField",
+                          type: "input/text",
                           properties: {
                             label: "Inspector Notes",
                             placeholder: "Optional remarks",
@@ -775,7 +774,7 @@ describe("Control Plane and Data Plane", () => {
                         {
                           id: "submit",
                           kind: "control",
-                          type: "button",
+                          type: "control/button",
                           properties: { label: "Submit Check" },
                           methods: [{ name: "invoke", sideEffects: "write" }],
                         },

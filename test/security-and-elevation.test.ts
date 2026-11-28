@@ -52,7 +52,7 @@ describe("Security, Authentication, and Privilege Elevation", () => {
         {
           id: "svc",
           kind: "api",
-          type: "service",
+          type: "api/service",
           methods: [{ name: "ping", sideEffects: "read" }],
         },
       ],
@@ -146,7 +146,7 @@ describe("Security, Authentication, and Privilege Elevation", () => {
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
         }),
       },
-      body: [{ id: "svc", kind: "api", type: "service" }],
+      body: [{ id: "svc", kind: "api", type: "api/service" }],
     });
     expServer.accept(stExp);
     const expClient = await AepClient.connect(ctExp, {
@@ -185,7 +185,7 @@ describe("Security, Authentication, and Privilege Elevation", () => {
         {
           id: "billing",
           kind: "api",
-          type: "rest",
+          type: "api/rest",
           properties: {
             elevation: {
               level: "confirm",
@@ -196,7 +196,7 @@ describe("Security, Authentication, and Privilege Elevation", () => {
             {
               id: "inv-42",
               kind: "endpoint",
-              type: "resource",
+              type: "api/resource",
               methods: [
                 {
                   name: "refund",

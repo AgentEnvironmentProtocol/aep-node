@@ -1,5 +1,11 @@
 import { AEP_ERROR_CODES, AepError } from "./errors.js";
-import { isValidNamespacedIdent, isValidPath, isValidSegment, parsePath } from "./path.js";
+import {
+  isValidMimeTypeTag,
+  isValidNamespacedIdent,
+  isValidPath,
+  isValidSegment,
+  parsePath,
+} from "./path.js";
 import type {
   AepNode,
   BodyChild,
@@ -11,6 +17,8 @@ import type {
   MethodDecl,
   NodeKind,
   Path,
+  ProtocolMap,
+  ViewState,
 } from "./types.js";
 
 const ELEMENT_KINDS: readonly NodeKind[] = [
@@ -27,25 +35,32 @@ const VALID_NODE_KINDS = new Set<NodeKind>([
   "interface",
   "api",
   "endpoint",
+  "database",
+  "data",
+  "object",
   "channel",
   ...ELEMENT_KINDS,
 ]);
 
 const ALLOWED_CHILDREN: Record<NodeKind | "body", ReadonlySet<NodeKind>> = {
-  body: new Set<NodeKind>(["ou", "interface", "api", "channel"]),
-  ou: new Set<NodeKind>(["ou", "interface", "api", "channel"]),
-  interface: new Set<NodeKind>([...ELEMENT_KINDS, "interface", "channel"]),
-  api: new Set<NodeKind>(["endpoint", "api", "channel"]),
-  endpoint: new Set<NodeKind>(["endpoint", "channel"]),
-  structure: new Set<NodeKind>([...ELEMENT_KINDS, "interface"]),
-  component: new Set<NodeKind>([...ELEMENT_KINDS, "interface", "channel"]),
-  document: new Set<NodeKind>([...ELEMENT_KINDS, "interface"]),
+  body: new Set<NodeKind>(["ou", "interface", "api", "database", "data", "object", "channel"]),
+  ou: new Set<NodeKind>(["ou", "interface", "api", "database", "data", "object", "channel"]),
+  interface: new Set<NodeKind>([...ELEMENT_KINDS, "data", "object", "interface", "channel"]),
+  api: new Set<NodeKind>(["endpoint", "api", "data", "object", "channel"]),
+  endpoint: new Set<NodeKind>(["endpoint", "data", "object", "channel"]),
+  database: new Set<NodeKind>(["database", "data", "object", "channel"]),
+  data: new Set<NodeKind>(["data", ...ELEMENT_KINDS, "object", "interface", "channel"]),
+  object: new Set<NodeKind>(["object", "data", "structure", "view", "channel"]),
+  structure: new Set<NodeKind>([...ELEMENT_KINDS, "data", "object", "interface"]),
+  component: new Set<NodeKind>([...ELEMENT_KINDS, "data", "object", "interface", "channel"]),
+  document: new Set<NodeKind>([...ELEMENT_KINDS, "data", "object", "interface"]),
   view: new Set<NodeKind>(ELEMENT_KINDS),
   editable: new Set<NodeKind>(ELEMENT_KINDS),
   control: new Set<NodeKind>(ELEMENT_KINDS),
   channel: new Set<NodeKind>(),
 };
 
+const VALID_LOCALITIES = new Set(["physical", "logical"]);
 const VALID_DIRECTIONS = new Set(["sense", "act", "duplex"]);
 const VALID_DELIVERY_MODES = new Set(["stream", "stream+seek"]);
 const VALID_PAYLOAD_MODES = new Set(["binary", "event"]);
@@ -61,6 +76,7 @@ const VALID_ALLOWED_FACTORS = new Set([
   "passkey",
   "token",
   "policy-attestation",
+  "external-hook",
 ]);
 const BOOLEAN_PROPERTY_KEYS = ["disabled", "readonly", "required", "editable", "modal"] as const;
 
@@ -130,13 +146,115 @@ export function validateElevationSpec(spec: unknown, context: string): asserts s
   }
 }
 
+export function validateViewState(
+  view: unknown,
+  context: string,
+  nodeType?: string,
+  children?: readonly AepNode[],
+  stateValue?: unknown,
+  hasChildren?: boolean,
+): asserts view is ViewState {
+  if (!isPlainObject(view)) {
+    throw new AepError(AEP_ERROR_CODES.INVALID_MESSAGE, `${context}.state.view must be an object`);
+  }
+  if (typeof view["isPartial"] !== "boolean") {
+    throw new AepError(
+      AEP_ERROR_CODES.INVALID_MESSAGE,
+      `${context}.state.view.isPartial must be a boolean`,
+    );
+  }
+  const materializedCount = view["materializedCount"];
+  if (
+    typeof materializedCount !== "number" ||
+    !Number.isInteger(materializedCount) ||
+    materializedCount < 0
+  ) {
+    throw new AepError(
+      AEP_ERROR_CODES.INVALID_MESSAGE,
+      `${context}.state.view.materializedCount must be a non-negative integer`,
+    );
+  }
+  const totalCount = view["totalCount"];
+  if (totalCount !== undefined) {
+    if (typeof totalCount !== "number" || !Number.isInteger(totalCount) || totalCount < 0) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_MESSAGE,
+        `${context}.state.view.totalCount must be a non-negative integer`,
+      );
+    }
+    if (totalCount < materializedCount) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_MESSAGE,
+        `${context}.state.view.totalCount (${totalCount}) MUST be >= materializedCount (${materializedCount})`,
+      );
+    }
+  }
+  if (view["offset"] !== undefined) {
+    const offset = view["offset"];
+    if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_MESSAGE,
+        `${context}.state.view.offset must be a non-negative integer`,
+      );
+    }
+  }
+  if (view["limit"] !== undefined) {
+    const limit = view["limit"];
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_MESSAGE,
+        `${context}.state.view.limit must be a positive integer`,
+      );
+    }
+  }
+  if (view["sort"] !== undefined) {
+    if (!Array.isArray(view["sort"])) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_MESSAGE, `${context}.state.view.sort must be an array`);
+    }
+    for (const spec of view["sort"]) {
+      if (
+        !isPlainObject(spec) ||
+        typeof spec["field"] !== "string" ||
+        (spec["dir"] !== "asc" && spec["dir"] !== "desc")
+      ) {
+        throw new AepError(
+          AEP_ERROR_CODES.INVALID_MESSAGE,
+          `${context}.state.view.sort entries require string field and dir "asc"|"desc"`,
+        );
+      }
+    }
+  }
+
+  if (view["isPartial"] === true) {
+    if (Array.isArray(children) && (children.length > 0 || hasChildren !== true)) {
+      const itemCount =
+        nodeType === "data/table"
+          ? children.filter((c) => c.type !== "data/column").length
+          : children.length;
+      if (itemCount > 0 && itemCount !== materializedCount) {
+        throw new AepError(
+          AEP_ERROR_CODES.INVALID_MESSAGE,
+          `${context}.state.view.materializedCount (${materializedCount}) must equal materialized item children count (${itemCount})`,
+        );
+      }
+    } else if (children === undefined && Array.isArray(stateValue)) {
+      if (stateValue.length !== materializedCount) {
+        throw new AepError(
+          AEP_ERROR_CODES.INVALID_MESSAGE,
+          `${context}.state.view.materializedCount (${materializedCount}) must equal inline state.value length (${stateValue.length})`,
+        );
+      }
+    }
+  }
+}
+
 function validatePropertiesMap(properties: unknown, kind: NodeKind, context: string): void {
   if (properties === undefined) {
     return;
   }
   validateKeyValueMapKeys(properties, "properties", context);
 
-  if (kind === "api" || kind === "endpoint") {
+  if (kind === "api" || kind === "endpoint" || kind === "database") {
     if (properties["bounds"] !== undefined) {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_MESSAGE,
@@ -147,6 +265,16 @@ function validatePropertiesMap(properties: unknown, kind: NodeKind, context: str
       throw new AepError(
         AEP_ERROR_CODES.INVALID_MESSAGE,
         `${context} of kind "${kind}" MUST NOT set properties.capture`,
+      );
+    }
+  }
+
+  if (properties["treeType"] !== undefined) {
+    const tt = properties["treeType"];
+    if (typeof tt !== "string" || !isValidMimeTypeTag(tt)) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_MESSAGE,
+        `${context}.properties.treeType must be a valid MIME TypeTag ("main/subtype")`,
       );
     }
   }
@@ -167,10 +295,10 @@ function validatePropertiesMap(properties: unknown, kind: NodeKind, context: str
   }
 
   const mediaType = properties["mediaType"];
-  if (mediaType !== undefined && (typeof mediaType !== "string" || mediaType.length === 0)) {
+  if (mediaType !== undefined && (typeof mediaType !== "string" || !isValidMimeTypeTag(mediaType))) {
     throw new AepError(
       AEP_ERROR_CODES.INVALID_MESSAGE,
-      `${context}.properties.mediaType must be a non-empty string`,
+      `${context}.properties.mediaType must be a valid MIME MediaType`,
     );
   }
 
@@ -226,7 +354,14 @@ function validatePropertiesMap(properties: unknown, kind: NodeKind, context: str
   }
 }
 
-function validateStateMap(state: unknown, kind: NodeKind, context: string): void {
+function validateStateMap(
+  state: unknown,
+  kind: NodeKind,
+  context: string,
+  nodeType?: string,
+  children?: readonly AepNode[],
+  hasChildren?: boolean,
+): void {
   if (state === undefined) {
     return;
   }
@@ -244,24 +379,15 @@ function validateStateMap(state: unknown, kind: NodeKind, context: string): void
     );
   }
 
+  if (state["view"] !== undefined) {
+    validateViewState(state["view"], context, nodeType, children, state["value"], hasChildren);
+  }
+
   if (kind === "control" && state["value"] !== undefined) {
     throw new AepError(
       AEP_ERROR_CODES.INVALID_MESSAGE,
       `Control node "${context}" is strictly stateless and MUST NOT hold state.value`,
     );
-  }
-
-  if (kind === "view") {
-    const bindingCount =
-      (state["value"] !== undefined ? 1 : 0) +
-      (state["binaryRef"] !== undefined ? 1 : 0) +
-      (state["channelRef"] !== undefined ? 1 : 0);
-    if (bindingCount > 1) {
-      throw new AepError(
-        AEP_ERROR_CODES.INVALID_MESSAGE,
-        `View node "${context}" MUST specify at most one of state.value, state.binaryRef, or state.channelRef`,
-      );
-    }
   }
 }
 
@@ -272,21 +398,21 @@ function validateTabularChild(
   childType: string | undefined,
   context: string,
 ): void {
-  if (parentKind !== "structure") {
+  if (parentKind !== "data") {
     return;
   }
-  if (parentType === "table") {
-    if (childKind !== "structure" || (childType !== "column" && childType !== "row")) {
+  if (parentType === "data/table") {
+    if (childKind !== "data" || (childType !== "data/column" && childType !== "data/row")) {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_MESSAGE,
-        `Table node child "${context}" MUST have kind "structure" and type "column" or "row"`,
+        `Table node child "${context}" MUST have kind "data" and type "data/column" or "data/row"`,
       );
     }
-  } else if (parentType === "row") {
-    if (childKind !== "structure" || childType !== "cell") {
+  } else if (parentType === "data/row") {
+    if (childKind !== "data" || childType !== "data/cell") {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_MESSAGE,
-        `Table row child "${context}" MUST have kind "structure" and type "cell"`,
+        `Table row child "${context}" MUST have kind "data" and type "data/cell"`,
       );
     }
   }
@@ -385,10 +511,10 @@ function validateBinaryRef(ref: unknown, context: string): void {
       `${context}.binaryRef.refId must be a non-empty string`,
     );
   }
-  if (typeof ref["mediaType"] !== "string" || ref["mediaType"].length === 0) {
+  if (typeof ref["mediaType"] !== "string" || !isValidMimeTypeTag(ref["mediaType"])) {
     throw new AepError(
       AEP_ERROR_CODES.INVALID_REFERENCE,
-      `${context}.binaryRef.mediaType must be a non-empty string`,
+      `${context}.binaryRef.mediaType must be a valid MIME MediaType`,
     );
   }
   if (ref["sizeBytes"] !== undefined) {
@@ -413,10 +539,10 @@ function validateStreamRef(ref: unknown, context: string): void {
       `${context}.streamRef.refId must be a non-empty string`,
     );
   }
-  if (typeof ref["mediaType"] !== "string" || ref["mediaType"].length === 0) {
+  if (typeof ref["mediaType"] !== "string" || !isValidMimeTypeTag(ref["mediaType"])) {
     throw new AepError(
       AEP_ERROR_CODES.INVALID_REFERENCE,
-      `${context}.streamRef.mediaType must be a non-empty string`,
+      `${context}.streamRef.mediaType must be a valid MIME MediaType`,
     );
   }
   if (ref["seek"] !== undefined) {
@@ -451,10 +577,10 @@ function validateChannelNode(node: ChannelNode, context: string): void {
       `Channel node "${context}" is a strict leaf and MUST NOT carry children`,
     );
   }
-  if (typeof node.mediaType !== "string" || node.mediaType.length === 0) {
+  if (typeof node.mediaType !== "string" || !isValidMimeTypeTag(node.mediaType)) {
     throw new AepError(
       AEP_ERROR_CODES.INVALID_MESSAGE,
-      `Channel node "${context}" requires a non-empty mediaType`,
+      `Channel node "${context}" requires a valid MIME mediaType`,
     );
   }
   if (!VALID_DIRECTIONS.has(node.direction)) {
@@ -516,6 +642,15 @@ export function validateNode(
     );
   }
   if (
+    node.locality !== undefined &&
+    (typeof node.locality !== "string" || !VALID_LOCALITIES.has(node.locality))
+  ) {
+    throw new AepError(
+      AEP_ERROR_CODES.INVALID_MESSAGE,
+      `Invalid Locality "${String(node.locality)}" at "${nodePath}"; expected "physical" or "logical"`,
+    );
+  }
+  if (
     node.revision !== undefined &&
     (typeof node.revision !== "number" || !Number.isInteger(node.revision) || node.revision < 0)
   ) {
@@ -537,10 +672,10 @@ export function validateNode(
       `Node "${nodePath}" of kind "${node.kind}" is not allowed inside parent kind "${parentKind}"`,
     );
   }
-  if (node.type !== undefined && (typeof node.type !== "string" || !isValidNamespacedIdent(node.type))) {
+  if (node.type !== undefined && (typeof node.type !== "string" || !isValidMimeTypeTag(node.type))) {
     throw new AepError(
       AEP_ERROR_CODES.INVALID_MESSAGE,
-      `Invalid TypeTag "${String(node.type)}" at "${nodePath}"`,
+      `Invalid MIME TypeTag "${String(node.type)}" at "${nodePath}"`,
     );
   }
   validateTabularChild(parentKind, parentType, node.kind, node.type, nodePath);
@@ -552,8 +687,16 @@ export function validateNode(
     );
   }
 
+  const children = node.kind === "channel" ? undefined : (node.children as readonly AepNode[] | undefined);
+  if (children !== undefined && !Array.isArray(children)) {
+    throw new AepError(
+      AEP_ERROR_CODES.INVALID_MESSAGE,
+      `Node "${nodePath}" children must be an array`,
+    );
+  }
+
   validatePropertiesMap(node.properties, node.kind, nodePath);
-  validateStateMap(node.state, node.kind, nodePath);
+  validateStateMap(node.state, node.kind, nodePath, node.type, children, node.hasChildren);
   validateMetaMap(node.meta, nodePath);
   validateMethodDecls(node.methods, nodePath);
   validateEventDecls(node.events, nodePath);
@@ -563,15 +706,8 @@ export function validateNode(
     return;
   }
 
-  const children = node.children as readonly AepNode[] | undefined;
   if (children === undefined) {
     return;
-  }
-  if (!Array.isArray(children)) {
-    throw new AepError(
-      AEP_ERROR_CODES.INVALID_MESSAGE,
-      `Node "${nodePath}" children must be an array`,
-    );
   }
 
   ancestors.add(node);
@@ -709,6 +845,7 @@ export function validateNodeCapabilities(
   node: AepNode,
   capabilities: CapabilitiesObject,
   nodePath?: Path,
+  protocols?: ProtocolMap,
 ): void {
   const path = nodePath ?? `/${node.id}`;
   if (!capabilities.nodeKinds.includes(node.kind)) {
@@ -717,34 +854,45 @@ export function validateNodeCapabilities(
       `Node "${path}" uses unsupported NodeKind "${node.kind}"`,
     );
   }
-  if (node.state?.binaryRef !== undefined && !capabilities.dataPlane.binaryReferences) {
+  if (
+    node.state?.binaryRef !== undefined &&
+    capabilities.dataPlane?.binaryReferences === false
+  ) {
     throw new AepError(
       AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
       `Node "${path}" uses state.binaryRef while binaryReferences capability is disabled`,
     );
   }
   if (node.kind === "channel") {
-    if (!capabilities.channelDirections.includes(node.direction)) {
+    const streamDesc = protocols?.["aep-stream"];
+    if (protocols && !streamDesc) {
       throw new AepError(
-        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        `Channel "${path}" uses unsupported direction "${node.direction}"`,
+        AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL,
+        `Channel "${path}" requires "aep-stream" sub-protocol`,
       );
     }
-    if (!capabilities.deliveryModes.includes(node.deliveryMode)) {
-      throw new AepError(
-        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        `Channel "${path}" uses unsupported deliveryMode "${node.deliveryMode}"`,
-      );
+    if (streamDesc) {
+      if (!streamDesc.features.includes(node.direction)) {
+        throw new AepError(
+          AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+          `Channel "${path}" uses unsupported direction "${node.direction}"`,
+        );
+      }
+      const payloadMode = node.payloadMode ?? "binary";
+      if (!streamDesc.features.includes(payloadMode)) {
+        throw new AepError(
+          AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+          `Channel "${path}" uses unsupported payloadMode "${payloadMode}"`,
+        );
+      }
+      if (node.deliveryMode === "stream+seek" && !streamDesc.features.includes("seek")) {
+        throw new AepError(
+          AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+          `Channel "${path}" uses "stream+seek" while "seek" feature is disabled`,
+        );
+      }
     }
-    const payloadMode = node.payloadMode ?? "binary";
-    const allowedPayloadModes = capabilities.channelPayloadModes ?? ["binary"];
-    if (!allowedPayloadModes.includes(payloadMode)) {
-      throw new AepError(
-        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        `Channel "${path}" uses unsupported payloadMode "${payloadMode}"`,
-      );
-    }
-    if (node.streamRef !== undefined && !capabilities.dataPlane.streamReferences) {
+    if (node.streamRef !== undefined && capabilities.dataPlane?.streamReferences === false) {
       throw new AepError(
         AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
         `Channel "${path}" uses streamRef while streamReferences capability is disabled`,
@@ -754,7 +902,7 @@ export function validateNodeCapabilities(
   }
   if (node.children) {
     for (const child of node.children) {
-      validateNodeCapabilities(child, capabilities, `${path}/${child.id}`);
+      validateNodeCapabilities(child, capabilities, `${path}/${child.id}`, protocols);
     }
   }
 }
@@ -762,9 +910,10 @@ export function validateNodeCapabilities(
 export function validateBodyCapabilities(
   body: readonly BodyChild[],
   capabilities: CapabilitiesObject,
+  protocols?: ProtocolMap,
 ): void {
   for (const child of body) {
-    validateNodeCapabilities(child, capabilities, `/${child.id}`);
+    validateNodeCapabilities(child, capabilities, `/${child.id}`, protocols);
   }
 }
 
@@ -779,20 +928,20 @@ export function validateMountContainment(
     }
     if (anchorKind === "interface" || anchorKind === "component") {
       const hasDisallowed = target.children.some(
-        (child) => child.kind === "ou" || child.kind === "api",
+        (child) => child.kind !== "interface" && child.kind !== "channel" && child.kind !== "data" && child.kind !== "object",
       );
       if (!hasDisallowed) {
         return;
       }
       throw new AepError(
         AEP_ERROR_CODES.INVALID_MESSAGE,
-        `Cannot mount a Body containing "ou" or "api" nodes under a "${anchorKind}" anchor`,
+        `Cannot mount a Body containing "${target.children.find((c) => c.kind !== "interface" && c.kind !== "channel" && c.kind !== "data" && c.kind !== "object")?.kind}" nodes under a "${anchorKind}" anchor`,
       );
     }
     if (anchorKind === "api") {
       const hasDisallowed = target.children.some((child) => {
         const k = child.kind as NodeKind;
-        return k !== "endpoint" && k !== "api" && k !== "channel";
+        return k !== "endpoint" && k !== "api" && k !== "data" && k !== "object" && k !== "channel";
       });
       if (!hasDisallowed) {
         return;
@@ -800,6 +949,35 @@ export function validateMountContainment(
       throw new AepError(
         AEP_ERROR_CODES.INVALID_MESSAGE,
         `Cannot mount a Body containing non-API nodes under an "api" anchor`,
+      );
+    }
+    if (anchorKind === "database" || anchorKind === "data") {
+      const hasDisallowed = target.children.some((child) => {
+        const k = child.kind;
+        if (anchorKind === "database") {
+          return k !== "database" && k !== "data" && k !== "object" && k !== "channel";
+        }
+        return k !== "data" && k !== "object" && k !== "interface" && k !== "channel";
+      });
+      if (!hasDisallowed) {
+        return;
+      }
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_MESSAGE,
+        `Cannot mount incompatible Body nodes under a "${anchorKind}" anchor`,
+      );
+    }
+    if (anchorKind === "object") {
+      const hasDisallowed = target.children.some((child) => {
+        const k = child.kind;
+        return k !== "object" && k !== "data" && k !== "channel";
+      });
+      if (!hasDisallowed) {
+        return;
+      }
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_MESSAGE,
+        `Cannot mount incompatible Body nodes under an "object" anchor`,
       );
     }
     throw new AepError(

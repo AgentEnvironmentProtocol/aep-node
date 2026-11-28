@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { AEP_ERROR_CODES, AepError } from "../core/errors.js";
-import { isPathWithin, isValidPath, rebasePath } from "../core/path.js";
+import {
+  isPathWithin,
+  isValidMimeTypeTag,
+  isValidPath,
+  rebasePath,
+  splitParentPath,
+} from "../core/path.js";
+import { hasProtocol, hasProtocolFeature } from "../core/profiles.js";
 import type {
   AepNode,
   AepValue,
@@ -8,6 +15,8 @@ import type {
   BodyChild,
   CapabilitiesObject,
   ChannelChunkParams,
+  ChannelConfigureParams,
+  ChannelConfigureResult,
   ChannelEvent,
   ChannelNode,
   ChannelOpenOptions,
@@ -22,9 +31,14 @@ import type {
   GetBinaryOptions,
   GetBinaryParams,
   GetBinaryResult,
+  ObjectNode,
   Path,
   PayloadMode,
   PrincipalDescriptor,
+  PriorNode,
+  ProtocolMap,
+  PutBinaryParams,
+  PutBinaryResult,
   ResumedSubscriptionStatus,
   SeekUnit,
   SessionRole,
@@ -35,7 +49,9 @@ import type { TreeStore } from "./tree-store.js";
 export interface ServerSessionContext {
   readonly sessionId: string;
   readonly role: SessionRole;
+  readonly protocols: ProtocolMap;
   readonly capabilities: CapabilitiesObject;
+  readonly priorNodes: PriorNode[];
   readonly peerIdentity?: Record<string, AepValue>;
   readonly principal?: PrincipalDescriptor;
 }
@@ -45,13 +61,17 @@ export type BinaryProviderResult =
   | {
       reference?: Partial<BinaryRef>;
       data: Uint8Array;
-      pathMap?: Record<string, Path>;
     };
 
 export type BinaryProviderFn = (
   params: GetBinaryOptions | undefined,
   session: ServerSessionContext,
 ) => Promise<BinaryProviderResult> | BinaryProviderResult;
+
+export type PutBinaryHandlerFn = (
+  params: PutBinaryParams,
+  session: ServerSessionContext,
+) => Promise<PutBinaryResult> | PutBinaryResult;
 
 export interface ChannelChunkInput {
   data?: Uint8Array;
@@ -85,10 +105,19 @@ export interface ServerChannelSampleOutput {
 
 export interface ServerChannelHandler {
   onOpen?(ctx: ChannelSubscriptionContext): Promise<void> | void;
+  onConfigure?(
+    params: ChannelConfigureParams["params"],
+    channel: ChannelNode,
+    session: ServerSessionContext,
+    ctx?: ChannelSubscriptionContext,
+  ): Promise<Record<string, AepValue> | void> | Record<string, AepValue> | void;
   onSend?(
     params: ChannelSendParams,
     ctx: ChannelSubscriptionContext,
-  ): Promise<{ accepted?: boolean; sequence?: number } | void> | { accepted?: boolean; sequence?: number } | void;
+  ):
+    | Promise<{ accepted?: boolean; sequence?: number } | void>
+    | { accepted?: boolean; sequence?: number }
+    | void;
   onSeek?(
     params: ChannelSeekParams,
     ctx: ChannelSubscriptionContext,
@@ -131,7 +160,10 @@ function findChannelByRefId(
   children: readonly BodyChild[],
   refId: string,
 ): { path: Path; node: ChannelNode } | undefined {
-  const walk = (nodes: readonly AepNode[], parentPath: Path): { path: Path; node: ChannelNode } | undefined => {
+  const walk = (
+    nodes: readonly AepNode[],
+    parentPath: Path,
+  ): { path: Path; node: ChannelNode } | undefined => {
     for (const node of nodes) {
       const nodePath = parentPath === "/" ? `/${node.id}` : `${parentPath}/${node.id}`;
       if (node.kind === "channel") {
@@ -148,33 +180,6 @@ function findChannelByRefId(
     return undefined;
   };
   return walk(children, "/");
-}
-
-function validateRegionParam(region: unknown): void {
-  if (region === undefined) {
-    return;
-  }
-  if (typeof region !== "object" || region === null || Array.isArray(region)) {
-    throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "region must be an object");
-  }
-  const r = region as Record<string, unknown>;
-  if (
-    typeof r["x"] !== "number" ||
-    !Number.isFinite(r["x"]) ||
-    typeof r["y"] !== "number" ||
-    !Number.isFinite(r["y"]) ||
-    typeof r["width"] !== "number" ||
-    !Number.isFinite(r["width"]) ||
-    r["width"] < 0 ||
-    typeof r["height"] !== "number" ||
-    !Number.isFinite(r["height"]) ||
-    r["height"] < 0
-  ) {
-    throw new AepError(
-      AEP_ERROR_CODES.INVALID_PARAMS,
-      "region requires finite x, y, width >= 0, height >= 0",
-    );
-  }
 }
 
 function isValidChannelEvent(value: unknown): value is ChannelEvent {
@@ -194,11 +199,35 @@ function isValidChannelEvent(value: unknown): value is ChannelEvent {
   return true;
 }
 
+function inferObjectType(mediaType: string): string {
+  if (mediaType.startsWith("image/")) return "object/image";
+  if (mediaType.startsWith("video/")) return "object/video";
+  if (mediaType.startsWith("audio/")) return "object/audio";
+  if (mediaType.startsWith("text/") || mediaType === "application/pdf") return "object/document";
+  return "object/file";
+}
+
+function sliceBytes(data: Uint8Array, opts?: GetBinaryOptions): Uint8Array {
+  if (!opts || (opts.offset === undefined && opts.length === undefined)) {
+    return data;
+  }
+  const start = opts.offset ?? 0;
+  if (!Number.isInteger(start) || start < 0) {
+    throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "getBinary offset must be a non-negative integer");
+  }
+  if (opts.length !== undefined && (!Number.isInteger(opts.length) || opts.length <= 0)) {
+    throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "getBinary length must be a positive integer");
+  }
+  const end = opts.length !== undefined ? start + opts.length : undefined;
+  return data.subarray(start, end);
+}
+
 export class DataPlaneManager {
   private readonly treeStore: TreeStore;
   private readonly binaries = new Map<string, BinaryEntry>();
   private readonly channelHandlers = new Map<string, ServerChannelHandler>();
   private readonly subscriptions = new Map<string, ActiveSubscription>();
+  private putBinaryHandler?: PutBinaryHandlerFn;
 
   constructor(treeStore: TreeStore) {
     this.treeStore = treeStore;
@@ -228,6 +257,10 @@ export class DataPlaneManager {
     return this.binaries.delete(refId);
   }
 
+  onPutBinary(handler: PutBinaryHandlerFn): void {
+    this.putBinaryHandler = handler;
+  }
+
   registerChannel(pathOrRefId: string, handler: ServerChannelHandler): void {
     this.channelHandlers.set(pathOrRefId, handler);
   }
@@ -236,40 +269,121 @@ export class DataPlaneManager {
     return this.channelHandlers.delete(pathOrRefId);
   }
 
+  private assertStorageOrBinaryCapability(session: ServerSessionContext, write = false): void {
+    const hasStorage = hasProtocol(session.protocols, "aep-storage");
+    const hasCoreBinary = session.capabilities.dataPlane?.binaryReferences === true;
+    if (!hasStorage && !hasCoreBinary) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL,
+        "aep-storage sub-protocol or dataPlane.binaryReferences is disabled for this session",
+      );
+    }
+    if (write) {
+      if (hasStorage && !hasProtocolFeature(session.protocols, "aep-storage", "putBinary")) {
+        throw new AepError(
+          AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+          'Feature "putBinary" is disabled in aep-storage',
+        );
+      }
+    } else if (hasStorage && !hasProtocolFeature(session.protocols, "aep-storage", "getBinary") && !hasCoreBinary) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+        'Feature "getBinary" is disabled in aep-storage',
+      );
+    }
+  }
+
   async getBinary(
     params: GetBinaryParams,
     session: ServerSessionContext,
   ): Promise<GetBinaryResult> {
-    if (!session.capabilities.dataPlane.binaryReferences) {
+    this.assertStorageOrBinaryCapability(session, false);
+    if (
+      !params ||
+      ((typeof params.refId !== "string" || params.refId.length === 0) &&
+        (typeof params.path !== "string" || params.path.length === 0) &&
+        (typeof params.uid !== "string" || params.uid.length === 0))
+    ) {
       throw new AepError(
-        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        "binaryReferences capability is disabled for this session",
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "data.getBinary requires at least one of refId, path, or uid",
       );
     }
-    if (!params || typeof params.refId !== "string" || params.refId.length === 0) {
-      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "data.getBinary requires non-empty refId");
-    }
-    validateRegionParam(params.params?.region);
 
-    const entry = this.binaries.get(params.refId);
+    let resolvedRefId = params.refId;
+    let fallbackNode: AepNode | undefined;
+
+    if (!resolvedRefId) {
+      if (params.uid) {
+        const byUid = this.treeStore.findNodeByUidInternal(params.uid);
+        if (!byUid) {
+          throw new AepError(AEP_ERROR_CODES.NODE_NOT_FOUND, `Node with uid "${params.uid}" not found`);
+        }
+        fallbackNode = byUid.node;
+        resolvedRefId = byUid.node.state?.binaryRef?.refId ?? byUid.path;
+      } else if (params.path) {
+        if (!isValidPath(params.path) || params.path === "/") {
+          throw new AepError(AEP_ERROR_CODES.INVALID_PATH, `Invalid path "${params.path}"`);
+        }
+        const found = this.treeStore.findNodeInternal(params.path);
+        if (!found) {
+          const moved = this.treeStore.resolveMove(params.path);
+          if (moved && params.followMoves) {
+            fallbackNode = this.treeStore.findNodeInternal(moved.toPath);
+            resolvedRefId = fallbackNode?.state?.binaryRef?.refId ?? moved.toPath;
+          } else if (moved) {
+            throw new AepError(
+              AEP_ERROR_CODES.NODE_MOVED,
+              `Node at "${params.path}" moved to "${moved.toPath}"`,
+              moved,
+            );
+          } else {
+            throw new AepError(AEP_ERROR_CODES.NODE_NOT_FOUND, `Node not found at "${params.path}"`);
+          }
+        } else {
+          fallbackNode = found;
+          resolvedRefId = found.state?.binaryRef?.refId ?? params.path;
+        }
+      }
+    }
+
+    const entry = resolvedRefId ? this.binaries.get(resolvedRefId) : undefined;
     if (!entry) {
+      if (fallbackNode?.state?.value !== undefined && typeof fallbackNode.state.value === "string") {
+        const rawBytes = new TextEncoder().encode(fallbackNode.state.value);
+        const sliced = sliceBytes(rawBytes, params.params);
+        const mediaType =
+          typeof fallbackNode.properties?.["mediaType"] === "string"
+            ? fallbackNode.properties["mediaType"]
+            : "text/plain";
+        return {
+          reference: {
+            refId: resolvedRefId ?? fallbackNode.id,
+            mediaType,
+            sizeBytes: rawBytes.byteLength,
+          },
+          data: sliced,
+        };
+      }
       throw new AepError(
         AEP_ERROR_CODES.BINARY_NOT_FOUND,
-        `BinaryRef "${params.refId}" not found`,
+        `BinaryRef "${resolvedRefId ?? params.path ?? params.uid}" not found`,
       );
     }
 
     const result = await entry.provider(params.params, session);
     if (result instanceof Uint8Array) {
+      const sliced = sliceBytes(result, params.params);
       return {
         reference: {
           ...structuredClone(entry.reference),
-          sizeBytes: result.byteLength,
+          sizeBytes: entry.reference.sizeBytes ?? result.byteLength,
         },
-        data: result,
+        data: sliced,
       };
     }
 
+    const sliced = sliceBytes(result.data, params.params);
     const mergedRef: BinaryRef = {
       ...structuredClone(entry.reference),
       ...result.reference,
@@ -277,8 +391,126 @@ export class DataPlaneManager {
     };
     return {
       reference: mergedRef,
-      data: result.data,
-      ...(result.pathMap !== undefined ? { pathMap: result.pathMap } : {}),
+      data: sliced,
+    };
+  }
+
+  async putBinary(
+    params: PutBinaryParams,
+    session: ServerSessionContext,
+    callbacks?: {
+      onNodeAdded?: (parentPath: Path, node: AepNode) => Promise<void>;
+      onNodeUpdated?: (path: Path, node: AepNode) => Promise<void>;
+    },
+  ): Promise<PutBinaryResult> {
+    this.assertStorageOrBinaryCapability(session, true);
+    if (session.role === "observer") {
+      throw new AepError(
+        AEP_ERROR_CODES.READ_ONLY_SESSION,
+        "Observer session cannot invoke data.putBinary",
+      );
+    }
+    if (
+      !params ||
+      typeof params.path !== "string" ||
+      !isValidPath(params.path) ||
+      params.path === "/" ||
+      typeof params.mediaType !== "string" ||
+      !isValidMimeTypeTag(params.mediaType) ||
+      !(params.data instanceof Uint8Array)
+    ) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "data.putBinary requires non-root path, valid mediaType, and Uint8Array data",
+      );
+    }
+
+    if (this.putBinaryHandler) {
+      return await this.putBinaryHandler(params, session);
+    }
+
+    const existing = this.treeStore.findNodeInternal(params.path);
+    if (existing) {
+      if (params.overwrite === false) {
+        throw new AepError(
+          AEP_ERROR_CODES.INVALID_PARAMS,
+          `Object at "${params.path}" already exists and overwrite is false`,
+        );
+      }
+      if (
+        params.expectedRevision !== undefined &&
+        existing.revision !== undefined &&
+        params.expectedRevision !== existing.revision
+      ) {
+        throw new AepError(
+          AEP_ERROR_CODES.REVISION_CONFLICT,
+          `Revision conflict on "${params.path}": expected ${params.expectedRevision}, actual ${existing.revision}`,
+        );
+      }
+      const refId = params.refId ?? existing.state?.binaryRef?.refId ?? `bin-${randomUUID()}`;
+      const reference: BinaryRef = {
+        refId,
+        mediaType: params.mediaType,
+        sizeBytes: params.data.byteLength,
+      };
+      this.registerBinary(reference, params.data);
+      const updated = this.treeStore.updateNode(
+        params.path,
+        (prev) => ({
+          ...prev,
+          properties: {
+            ...(prev.properties ?? {}),
+            mediaType: params.mediaType,
+            sizeBytes: params.data.byteLength,
+          },
+          state: {
+            ...(prev.state ?? {}),
+            binaryRef: reference,
+          },
+        }),
+        session.capabilities,
+      );
+      await callbacks?.onNodeUpdated?.(params.path, updated);
+      return {
+        path: params.path,
+        ...(updated.uid !== undefined ? { uid: updated.uid } : {}),
+        reference,
+        ...(updated.revision !== undefined ? { revision: updated.revision } : {}),
+        writtenBytes: params.data.byteLength,
+      };
+    }
+
+    const { parentPath, id } = splitParentPath(params.path);
+    const refId = params.refId ?? `bin-${randomUUID()}`;
+    const reference: BinaryRef = {
+      refId,
+      mediaType: params.mediaType,
+      sizeBytes: params.data.byteLength,
+    };
+    this.registerBinary(reference, params.data);
+
+    const newNode: ObjectNode = {
+      id,
+      uid: `uid-${randomUUID()}`,
+      kind: "object",
+      type: inferObjectType(params.mediaType),
+      revision: 1,
+      properties: {
+        mediaType: params.mediaType,
+        sizeBytes: params.data.byteLength,
+      },
+      state: {
+        binaryRef: reference,
+      },
+    };
+    const added = this.treeStore.addNode(parentPath, newNode, undefined, session.capabilities);
+    await callbacks?.onNodeAdded?.(parentPath, added);
+    return {
+      path: params.path,
+      ...(added.uid !== undefined ? { uid: added.uid } : {}),
+      reference,
+      ...(added.revision !== undefined ? { revision: added.revision } : {}),
+      writtenBytes: params.data.byteLength,
     };
   }
 
@@ -427,13 +659,19 @@ export class DataPlaneManager {
     session: ServerSessionContext,
     emit: (method: string, payload: unknown) => Promise<void>,
   ): Promise<ChannelOpenResult> {
+    if (!hasProtocol(session.protocols, "aep-stream")) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL,
+        'Streaming channels require "aep-stream" sub-protocol',
+      );
+    }
     if (
       !session.capabilities.nodeKinds.includes("channel") ||
-      !session.capabilities.dataPlane.streamReferences
+      session.capabilities.dataPlane?.streamReferences === false
     ) {
       throw new AepError(
         AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        "Streaming channels are not supported in the negotiated profile",
+        "Streaming channels are not supported in the negotiated capabilities",
       );
     }
 
@@ -444,24 +682,26 @@ export class DataPlaneManager {
       params?.followMoves,
     );
 
-    if (!session.capabilities.channelDirections.includes(channel.direction)) {
+    if (!hasProtocolFeature(session.protocols, "aep-stream", channel.direction)) {
       throw new AepError(
         AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        `Channel direction "${channel.direction}" is outside negotiated capabilities`,
+        `Channel direction "${channel.direction}" is outside negotiated aep-stream features`,
       );
     }
-    if (!session.capabilities.deliveryModes.includes(channel.deliveryMode)) {
+    if (
+      channel.deliveryMode === "stream+seek" &&
+      !hasProtocolFeature(session.protocols, "aep-stream", "seek")
+    ) {
       throw new AepError(
         AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        `Channel deliveryMode "${channel.deliveryMode}" is outside negotiated capabilities`,
+        `Channel deliveryMode "${channel.deliveryMode}" is outside negotiated aep-stream features`,
       );
     }
     const payloadMode: PayloadMode = channel.payloadMode ?? "binary";
-    const allowedPayloadModes = session.capabilities.channelPayloadModes ?? ["binary"];
-    if (!allowedPayloadModes.includes(payloadMode)) {
+    if (!hasProtocolFeature(session.protocols, "aep-stream", payloadMode)) {
       throw new AepError(
         AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
-        `Channel payloadMode "${payloadMode}" is outside negotiated capabilities`,
+        `Channel payloadMode "${payloadMode}" is outside negotiated aep-stream features`,
       );
     }
 
@@ -606,6 +846,117 @@ export class DataPlaneManager {
     };
   }
 
+  async configureChannel(
+    params: ChannelConfigureParams,
+    session: ServerSessionContext,
+    onNodeUpdated?: (path: Path, node: AepNode) => Promise<void>,
+  ): Promise<ChannelConfigureResult> {
+    if (!hasProtocol(session.protocols, "aep-stream")) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL,
+        'channel.configure requires "aep-stream" sub-protocol',
+      );
+    }
+    if (!hasProtocolFeature(session.protocols, "aep-stream", "configure")) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
+        'Feature "configure" is disabled in aep-stream',
+      );
+    }
+    if (session.role === "observer") {
+      throw new AepError(
+        AEP_ERROR_CODES.READ_ONLY_SESSION,
+        "Observer session cannot invoke channel.configure",
+      );
+    }
+    if (!params || !params.params || typeof params.params !== "object") {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "channel.configure requires params object");
+    }
+
+    const p = params.params;
+    if (p.volume !== undefined && (typeof p.volume !== "number" || p.volume < 0 || p.volume > 1)) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "volume must be between 0.0 and 1.0");
+    }
+    if (
+      p.quality !== undefined &&
+      (typeof p.quality !== "number" || !Number.isInteger(p.quality) || p.quality < 1 || p.quality > 100)
+    ) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "quality must be an integer between 1 and 100");
+    }
+
+    let targetPath: Path;
+    let channel: ChannelNode;
+    let sub: ActiveSubscription | undefined;
+
+    if (params.subscriptionId) {
+      sub = this.subscriptions.get(params.subscriptionId);
+      if (!sub || sub.closed || sub.session.sessionId !== session.sessionId) {
+        throw new AepError(
+          AEP_ERROR_CODES.CHANNEL_NOT_FOUND,
+          `Active subscription "${params.subscriptionId}" not found`,
+        );
+      }
+      targetPath = sub.path;
+      channel = sub.channel;
+    } else {
+      const resolved = this.resolveChannelTarget(params.path, undefined, params.uid, true);
+      targetPath = resolved.path;
+      channel = resolved.channel;
+    }
+
+    if (sub && p.eventFilter !== undefined) {
+      sub.params = { ...(sub.params ?? {}), eventFilter: p.eventFilter };
+    }
+
+    const handler = sub?.handler ?? this.lookupHandler(targetPath, channel.streamRef?.refId);
+    const handlerApplied = handler?.onConfigure
+      ? await handler.onConfigure(p, channel, session, sub?.ctx)
+      : undefined;
+
+    const applied: Record<string, AepValue> = {};
+    for (const [k, v] of Object.entries(p)) {
+      if (v !== undefined) {
+        applied[k] = structuredClone(v) as AepValue;
+      }
+    }
+    if (handlerApplied) {
+      Object.assign(applied, handlerApplied);
+    }
+
+    const updated = this.treeStore.updateNode(
+      targetPath,
+      (prev) => {
+        const nextState: Record<string, AepValue> = {
+          ...((prev.state as Record<string, AepValue> | undefined) ?? {}),
+        };
+        for (const [k, v] of Object.entries(applied)) {
+          if (k === "eventFilter" || k === "codec") {
+            continue;
+          }
+          if (v === null) {
+            delete nextState[k];
+          } else {
+            nextState[k] = v;
+          }
+        }
+        return {
+          ...prev,
+          state: nextState,
+        };
+      },
+      session.capabilities,
+    );
+    if (sub) {
+      sub.channel = updated as ChannelNode;
+    }
+    await onNodeUpdated?.(targetPath, updated);
+
+    return {
+      applied,
+      ...(updated.revision !== undefined ? { revision: updated.revision } : {}),
+    };
+  }
+
   async sendChannel(
     params: ChannelSendParams,
     session: ServerSessionContext,
@@ -677,7 +1028,18 @@ export class DataPlaneManager {
     params: ChannelSeekParams,
     session: ServerSessionContext,
   ): Promise<ChannelSeekResult> {
-    if (!params || typeof params.subscriptionId !== "string" || typeof params.offset !== "number" || !Number.isFinite(params.offset)) {
+    if (!hasProtocol(session.protocols, "aep-stream")) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL,
+        'channel.seek requires "aep-stream" sub-protocol',
+      );
+    }
+    if (
+      !params ||
+      typeof params.subscriptionId !== "string" ||
+      typeof params.offset !== "number" ||
+      !Number.isFinite(params.offset)
+    ) {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_PARAMS,
         "channel.seek requires subscriptionId and finite numeric offset",
@@ -693,7 +1055,8 @@ export class DataPlaneManager {
     }
 
     if (
-      !session.capabilities.dataPlane.seek ||
+      !hasProtocolFeature(session.protocols, "aep-stream", "seek") ||
+      session.capabilities.dataPlane?.seek === false ||
       sub.channel.deliveryMode !== "stream+seek" ||
       sub.reference.seek?.seekable === false
     ) {
@@ -725,7 +1088,16 @@ export class DataPlaneManager {
     params: ChannelSampleParams,
     session: ServerSessionContext,
   ): Promise<ChannelSampleResult> {
-    if (!session.capabilities.dataPlane.sample) {
+    if (!hasProtocol(session.protocols, "aep-stream")) {
+      throw new AepError(
+        AEP_ERROR_CODES.UNSUPPORTED_PROTOCOL,
+        'channel.sample requires "aep-stream" sub-protocol',
+      );
+    }
+    if (
+      !hasProtocolFeature(session.protocols, "aep-stream", "sample") ||
+      session.capabilities.dataPlane?.sample === false
+    ) {
       throw new AepError(
         AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
         "channel.sample capability is disabled for this session",

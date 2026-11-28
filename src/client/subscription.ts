@@ -2,6 +2,8 @@ import type {
   ChannelClosedParams,
   ChannelCloseResult,
   ChannelChunkParams,
+  ChannelConfigureParams,
+  ChannelConfigureResult,
   ChannelEvent,
   ChannelOpenResult,
   ChannelSeekParams,
@@ -18,6 +20,7 @@ import type {
 export interface ClientSubscriptionBridge {
   send(params: ChannelSendParams): Promise<ChannelSendResult>;
   seek(params: ChannelSeekParams): Promise<ChannelSeekResult>;
+  configure?(params: ChannelConfigureParams): Promise<ChannelConfigureResult>;
   close(subscriptionId: string): Promise<ChannelCloseResult>;
 }
 
@@ -110,6 +113,18 @@ export class ClientChannelSubscription implements AsyncIterable<ChannelChunkPara
       subscriptionId: this.subscriptionId,
       offset,
       ...(unit !== undefined ? { unit } : {}),
+    });
+  }
+
+  async configure(
+    params: ChannelConfigureParams["params"],
+  ): Promise<ChannelConfigureResult> {
+    if (!this.bridge.configure) {
+      throw new Error("Channel configure is not supported by this client bridge");
+    }
+    return await this.bridge.configure({
+      subscriptionId: this.subscriptionId,
+      params,
     });
   }
 

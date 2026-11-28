@@ -1,15 +1,21 @@
 import { AEP_ERROR_CODES, AepError } from "./errors.js";
-import { isValidPath, parsePath } from "./path.js";
-import type {
-  AepNode,
-  AepValue,
-  BodyChild,
-  BodyRoot,
-  Path,
-  TreeQueryKeyValueFilter,
-  TreeQueryMatch,
-  TreeQueryParams,
-  TreeQueryResult,
+import { isValidPath, matchesTypePattern, parsePath } from "./path.js";
+import {
+  META_KEYS,
+  PROPERTY_KEYS,
+  type AepNode,
+  type AepValue,
+  type BodyChild,
+  type BodyRoot,
+  type FilterExpr,
+  type Path,
+  type ProtocolId,
+  type ProtocolMap,
+  type SortSpec,
+  type TreeQueryKeyValueFilter,
+  type TreeQueryMatch,
+  type TreeQueryParams,
+  type TreeQueryResult,
 } from "./types.js";
 
 export function deepEqualValue(a: unknown, b: unknown): boolean {
@@ -62,6 +68,9 @@ export function cloneNode<T extends AepNode>(node: T, maxDepth?: number): T {
   }
   if (node.type !== undefined) {
     copy["type"] = node.type;
+  }
+  if (node.locality !== undefined) {
+    copy["locality"] = node.locality;
   }
   if (node.revision !== undefined) {
     copy["revision"] = node.revision;
@@ -182,21 +191,11 @@ export function findNodeByUidInChildren(
   return walk(children, basePath);
 }
 
-function matchesTypeTag(nodeType: string | undefined, patterns: readonly string[]): boolean {
+function matchesTypeTagList(nodeType: string | undefined, patterns: readonly string[]): boolean {
   if (!nodeType) {
     return false;
   }
-  for (const pattern of patterns) {
-    if (pattern.endsWith(".*")) {
-      const prefix = pattern.slice(0, -1);
-      if (nodeType.startsWith(prefix)) {
-        return true;
-      }
-    } else if (nodeType === pattern) {
-      return true;
-    }
-  }
-  return false;
+  return patterns.some((pattern) => matchesTypePattern(nodeType, pattern));
 }
 
 function collectStrings(value: AepValue | undefined, out: string[]): void {
@@ -259,14 +258,72 @@ function matchesKeyValueFilters(
   return true;
 }
 
-export function matchesQueryPredicates(node: AepNode, params: TreeQueryParams): boolean {
+function nodeSupportsProtocol(
+  node: AepNode,
+  protocolId: ProtocolId,
+  sessionProtocols?: ProtocolMap,
+): boolean {
+  const propProtos = node.properties?.[PROPERTY_KEYS.PROTOCOLS];
+  if (
+    propProtos &&
+    typeof propProtos === "object" &&
+    !Array.isArray(propProtos) &&
+    Object.prototype.hasOwnProperty.call(propProtos, protocolId)
+  ) {
+    return true;
+  }
+  const mountMeta = node.meta?.[META_KEYS.MOUNT];
+  if (mountMeta && typeof mountMeta === "object" && !Array.isArray(mountMeta)) {
+    const mountProtos = (mountMeta as Record<string, unknown>)["protocols"];
+    if (
+      mountProtos &&
+      typeof mountProtos === "object" &&
+      !Array.isArray(mountProtos) &&
+      Object.prototype.hasOwnProperty.call(mountProtos, protocolId)
+    ) {
+      return true;
+    }
+  }
+  if (sessionProtocols && sessionProtocols[protocolId]) {
+    if (protocolId === "aep-core") return true;
+    if (protocolId === "aep-stream" && node.kind === "channel") return true;
+    if (protocolId === "aep-db" && (node.kind === "database" || node.type?.startsWith("db/"))) return true;
+    if (protocolId === "aep-storage" && node.kind === "object") return true;
+    if (
+      protocolId === "aep-ui" &&
+      (node.kind === "structure" ||
+        node.kind === "component" ||
+        node.kind === "document" ||
+        node.kind === "view" ||
+        node.kind === "editable" ||
+        node.kind === "control" ||
+        (node.kind === "interface" && node.type?.startsWith("ui/")))
+    ) {
+      return true;
+    }
+    if (protocolId === "aep-terminal" && node.type?.startsWith("term/")) return true;
+  }
+  return false;
+}
+
+export function matchesQueryPredicates(
+  node: AepNode,
+  params: TreeQueryParams,
+  sessionProtocols?: ProtocolMap,
+): boolean {
   if (params.uids && (!node.uid || !params.uids.includes(node.uid))) {
     return false;
   }
   if (params.kinds && !params.kinds.includes(node.kind)) {
     return false;
   }
-  if (params.types && !matchesTypeTag(node.type, params.types)) {
+  if (params.types && !matchesTypeTagList(node.type, params.types)) {
+    return false;
+  }
+  if (params.locality !== undefined && node.locality !== params.locality) {
+    return false;
+  }
+  if (params.hasProtocol !== undefined && !nodeSupportsProtocol(node, params.hasProtocol, sessionProtocols)) {
     return false;
   }
   if (params.properties && !matchesKeyValueFilters(node.properties, params.properties)) {
@@ -316,6 +373,7 @@ export function querySubtree(
   target: BodyRoot | AepNode,
   basePath: Path,
   params: TreeQueryParams,
+  sessionProtocols?: ProtocolMap,
 ): TreeQueryMatch[] {
   if (!isValidPath(basePath)) {
     throw new AepError(AEP_ERROR_CODES.INVALID_PATH, `Invalid query root path: "${basePath}"`);
@@ -329,7 +387,7 @@ export function querySubtree(
     if (params.maxDepth !== undefined && depth > params.maxDepth) {
       return;
     }
-    if (matchesQueryPredicates(node, params)) {
+    if (matchesQueryPredicates(node, params, sessionProtocols)) {
       matches.push({
         path,
         node: cloneNode(node, 0),
@@ -385,4 +443,124 @@ export function paginateMatches(
     totalCount: matches.length,
     ...(hasMore ? { nextCursor: String(nextOffset) } : {}),
   };
+}
+
+function readFieldValue(record: Record<string, unknown>, field: string): unknown {
+  const parts = field.split(".");
+  let curr: unknown = record;
+  for (const part of parts) {
+    if (curr === null || typeof curr !== "object" || Array.isArray(curr)) {
+      return undefined;
+    }
+    curr = (curr as Record<string, unknown>)[part];
+  }
+  return curr;
+}
+
+export function evaluateFilterExpr(
+  record: Record<string, unknown>,
+  filter: FilterExpr | null | undefined,
+): boolean {
+  if (!filter) {
+    return true;
+  }
+  if (filter.op === "and") {
+    return (filter.filters ?? []).every((sub) => evaluateFilterExpr(record, sub));
+  }
+  if (filter.op === "or") {
+    return (filter.filters ?? []).some((sub) => evaluateFilterExpr(record, sub));
+  }
+  if (filter.op === "not") {
+    const first = filter.filters?.[0];
+    return first ? !evaluateFilterExpr(record, first) : true;
+  }
+  const field = filter.field;
+  if (!field) {
+    return false;
+  }
+  const actual = readFieldValue(record, field);
+  const target = filter.value;
+
+  switch (filter.op) {
+    case "exists":
+      return actual !== undefined;
+    case "eq":
+      return deepEqualValue(actual, target);
+    case "ne":
+      return !deepEqualValue(actual, target);
+    case "lt":
+      return (
+        (typeof actual === "number" && typeof target === "number" && actual < target) ||
+        (typeof actual === "string" && typeof target === "string" && actual < target)
+      );
+    case "lte":
+      return (
+        (typeof actual === "number" && typeof target === "number" && actual <= target) ||
+        (typeof actual === "string" && typeof target === "string" && actual <= target)
+      );
+    case "gt":
+      return (
+        (typeof actual === "number" && typeof target === "number" && actual > target) ||
+        (typeof actual === "string" && typeof target === "string" && actual > target)
+      );
+    case "gte":
+      return (
+        (typeof actual === "number" && typeof target === "number" && actual >= target) ||
+        (typeof actual === "string" && typeof target === "string" && actual >= target)
+      );
+    case "in":
+      return Array.isArray(target) && target.some((item) => deepEqualValue(actual, item));
+    case "contains":
+      if (typeof actual === "string" && typeof target === "string") {
+        return actual.includes(target);
+      }
+      if (Array.isArray(actual)) {
+        return actual.some((item) => deepEqualValue(item, target));
+      }
+      return false;
+    case "startsWith":
+      return typeof actual === "string" && typeof target === "string" && actual.startsWith(target);
+    case "regex":
+      if (typeof actual !== "string" || typeof target !== "string") {
+        return false;
+      }
+      try {
+        return new RegExp(target).test(actual);
+      } catch {
+        return false;
+      }
+    default:
+      return false;
+  }
+}
+
+export function sortRecords<T extends Record<string, unknown>>(
+  items: readonly T[],
+  sortSpecs: readonly SortSpec[],
+): T[] {
+  if (sortSpecs.length === 0) {
+    return [...items];
+  }
+  return [...items].sort((a, b) => {
+    for (const spec of sortSpecs) {
+      const va = readFieldValue(a, spec.field);
+      const vb = readFieldValue(b, spec.field);
+      let cmp = 0;
+      if (va === vb) {
+        cmp = 0;
+      } else if (va === undefined || va === null) {
+        cmp = -1;
+      } else if (vb === undefined || vb === null) {
+        cmp = 1;
+      } else if (typeof va === "number" && typeof vb === "number") {
+        cmp = va - vb;
+      } else {
+        cmp = String(va).localeCompare(String(vb));
+      }
+      if (cmp !== 0) {
+        return spec.dir === "desc" ? -cmp : cmp;
+      }
+    }
+    return 0;
+  });
 }

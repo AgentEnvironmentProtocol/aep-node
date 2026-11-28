@@ -1,7 +1,25 @@
 import { AEP_ERROR_CODES, AepError } from "./errors.js";
-import type { AepNode, DataRenderOptions, DataRenderResult, Path } from "./types.js";
+import type {
+  AepNode,
+  AppearanceSpec,
+  CropRegion,
+  DataRenderResult,
+  LayoutSpec,
+  NodeKind,
+  Path,
+  Region,
+  RenderHitTestResult,
+  RenderSettings,
+} from "./types.js";
 
-const NON_VISUAL_KINDS = new Set(["ou", "api", "endpoint", "channel"]);
+const NON_VISUAL_KINDS = new Set<NodeKind>(["ou", "api", "endpoint", "database", "channel"]);
+const RENDERABLE_OBJECT_TYPES = new Set([
+  "object/image",
+  "object/document",
+  "substructure/page",
+  "substructure/frame",
+  "substructure/region",
+]);
 
 interface LayoutBox {
   node: AepNode;
@@ -35,7 +53,7 @@ function truncateText(value: string, maxLen: number): string {
 }
 
 function formatStateValue(node: AepNode): string {
-  if (node.kind === "editable" && node.type === "passwordField") {
+  if (node.kind === "editable" && node.type === "input/password") {
     if (node.state?.value !== undefined && node.state.value !== "") {
       return "••••";
     }
@@ -58,7 +76,16 @@ function isAnnotatedTarget(node: AepNode, isRoot: boolean): boolean {
   if (isRoot) {
     return false;
   }
-  if (node.kind === "editable" || node.kind === "control" || node.kind === "component" || node.kind === "interface") {
+  if (
+    node.kind === "editable" ||
+    node.kind === "control" ||
+    node.kind === "component" ||
+    node.kind === "interface" ||
+    node.kind === "endpoint"
+  ) {
+    return true;
+  }
+  if (node.kind === "data" && (node.type === "data/form" || node.type === "data/table" || node.type === "data/row")) {
     return true;
   }
   if (node.kind === "view" && (node.state?.channelRef !== undefined || node.state?.binaryRef !== undefined)) {
@@ -79,14 +106,48 @@ function readBounds(node: AepNode): { x: number; y: number; width: number; heigh
     typeof (b as Record<string, unknown>)["height"] === "number"
   ) {
     const rec = b as Record<string, number>;
+    const x = rec["x"]!;
+    const y = rec["y"]!;
+    const width = rec["width"]!;
+    const height = rec["height"]!;
+    // Anti-spoofing invariant: clamp negative off-screen coordinates for inline elements
     return {
-      x: rec["x"]!,
-      y: rec["y"]!,
-      width: rec["width"]!,
-      height: rec["height"]!,
+      x: Math.max(0, x),
+      y: Math.max(0, y),
+      width,
+      height,
     };
   }
   return null;
+}
+
+function readLayout(node: AepNode): LayoutSpec | undefined {
+  const raw = node.properties?.["layout"];
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as unknown as LayoutSpec;
+  }
+  return undefined;
+}
+
+function readAppearance(node: AepNode): AppearanceSpec | undefined {
+  const raw = node.properties?.["appearance"];
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as unknown as AppearanceSpec;
+  }
+  return undefined;
+}
+
+function getPadding(layout: LayoutSpec | undefined): number {
+  if (!layout?.padding) {
+    return 8;
+  }
+  if (typeof layout.padding === "number" && Number.isFinite(layout.padding) && layout.padding >= 0) {
+    return layout.padding;
+  }
+  if (typeof layout.padding === "object") {
+    return Math.max(0, layout.padding.left ?? layout.padding.top ?? 8);
+  }
+  return 8;
 }
 
 function isContainerKind(node: AepNode): boolean {
@@ -94,17 +155,30 @@ function isContainerKind(node: AepNode): boolean {
     node.kind === "interface" ||
     node.kind === "structure" ||
     node.kind === "component" ||
-    node.kind === "document"
+    node.kind === "document" ||
+    node.kind === "data" ||
+    node.kind === "object" ||
+    node.kind === "ou" ||
+    node.kind === "api" ||
+    node.kind === "database"
   );
 }
 
 function getHeaderHeight(node: AepNode): number {
-  if (node.kind === "interface" || node.kind === "component" || node.kind === "document") {
+  if (
+    node.kind === "interface" ||
+    node.kind === "component" ||
+    node.kind === "document" ||
+    node.kind === "ou" ||
+    node.kind === "api" ||
+    node.kind === "database"
+  ) {
     return 24;
   }
   if (
-    node.kind === "structure" &&
-    (node.type === "form" || node.type === "section" || node.type === "table")
+    (node.kind === "structure" && node.type === "layout/section") ||
+    (node.kind === "data" && (node.type === "data/form" || node.type === "data/table" || node.type === "term/history")) ||
+    (node.kind === "object" && (node.type === "storage/directory" || node.type === "storage/bucket" || node.type === "storage/prefix"))
   ) {
     return 22;
   }
@@ -112,13 +186,14 @@ function getHeaderHeight(node: AepNode): number {
 }
 
 function isHorizontalContainer(node: AepNode): boolean {
-  if (node.kind !== "structure") {
-    return false;
-  }
-  if (node.type === "stack" && node.properties?.["orientation"] === "horizontal") {
+  const layout = readLayout(node);
+  if (layout?.flow === "horizontal" || layout?.flow === "split") {
     return true;
   }
-  if (node.type === "row") {
+  if (node.kind === "structure" && node.type === "layout/stack" && node.properties?.["orientation"] === "horizontal") {
+    return true;
+  }
+  if (node.kind === "data" && node.type === "data/row") {
     return true;
   }
   return false;
@@ -136,11 +211,17 @@ function layoutTree(
   pathMap: Record<string, Path>,
   counter: { next: number },
   isRoot: boolean,
+  universalViews: boolean,
 ): LayoutBox {
   const explicitBounds = readBounds(node);
+  const layout = readLayout(node);
   const boxX = explicitBounds ? explicitBounds.x : x;
   const boxY = explicitBounds ? explicitBounds.y : y;
-  const boxWidth = explicitBounds ? Math.max(40, explicitBounds.width) : availWidth;
+  const layoutWidth =
+    typeof layout?.width === "number" && Number.isFinite(layout.width)
+      ? Math.max(40, layout.width)
+      : availWidth;
+  const boxWidth = explicitBounds ? Math.max(40, explicitBounds.width) : layoutWidth;
 
   let marker: string | undefined;
   if (annotatePaths && isAnnotatedTarget(node, isRoot)) {
@@ -153,10 +234,17 @@ function layoutTree(
     !node.children ||
     (maxDepth !== undefined && depth >= maxDepth)
       ? []
-      : node.children.filter((c) => !NON_VISUAL_KINDS.has(c.kind));
+      : universalViews
+        ? node.children
+        : node.children.filter((c) => !NON_VISUAL_KINDS.has(c.kind));
 
   if (rawChildren.length === 0) {
-    const defaultHeight = isContainerKind(node) ? 44 : 32;
+    const defaultHeight =
+      typeof layout?.height === "number" && Number.isFinite(layout.height)
+        ? Math.max(24, layout.height)
+        : isContainerKind(node)
+          ? 44
+          : 32;
     return {
       node,
       path,
@@ -170,8 +258,8 @@ function layoutTree(
     };
   }
 
-  const pad = 8;
-  const gap = 6;
+  const pad = getPadding(layout);
+  const gap = typeof layout?.gap === "number" && Number.isFinite(layout.gap) ? Math.max(0, layout.gap) : 6;
   const headerH = getHeaderHeight(node);
   const innerX = boxX + pad;
   let cursorY = boxY + headerH + pad;
@@ -197,6 +285,7 @@ function layoutTree(
         pathMap,
         counter,
         false,
+        universalViews,
       );
       childBoxes.push(childBox);
       if (childBox.height > maxRowH) {
@@ -204,7 +293,7 @@ function layoutTree(
       }
     }
     cursorY += maxRowH + pad;
-  } else if (node.kind === "structure" && node.type === "grid") {
+  } else if (layout?.flow === "grid" || (node.kind === "structure" && node.type === "layout/grid")) {
     const rawCols = node.properties?.["columns"];
     const cols =
       typeof rawCols === "number" && Number.isInteger(rawCols) && rawCols > 0
@@ -231,6 +320,7 @@ function layoutTree(
           pathMap,
           counter,
           false,
+          universalViews,
         );
         childBoxes.push(childBox);
         if (childBox.height > rowH) {
@@ -255,6 +345,7 @@ function layoutTree(
         pathMap,
         counter,
         false,
+        universalViews,
       );
       childBoxes.push(childBox);
       cursorY += childBox.height + gap;
@@ -307,6 +398,14 @@ function scaleBoxes(box: LayoutBox, sx: number, sy: number): void {
   }
 }
 
+function shiftBoxes(box: LayoutBox, dx: number, dy: number): void {
+  box.x -= dx;
+  box.y -= dy;
+  for (const child of box.children) {
+    shiftBoxes(child, dx, dy);
+  }
+}
+
 function describePrimitiveLabel(box: LayoutBox): string {
   const { node, marker } = box;
   const markerPrefix = marker ? `[${marker}] ` : "";
@@ -320,20 +419,24 @@ function describePrimitiveLabel(box: LayoutBox): string {
     typeof node.properties?.["placeholder"] === "string" ? node.properties["placeholder"] : undefined;
 
   if (node.kind === "view") {
-    if (node.type === "image") {
+    if (node.type === "view/image") {
       return `${markerPrefix}[IMAGE: ${altProp ?? node.id}]`;
     }
-    if (node.type === "icon") {
+    if (node.type === "view/icon") {
       return `${markerPrefix}[ICON: ${altProp ?? node.id}]`;
     }
-    if (node.type === "videoSurface") {
+    if (node.type === "view/video-surface") {
       return `${markerPrefix}[VIDEO: ${node.state?.channelRef ?? altProp ?? node.id}]`;
     }
-    if (node.type === "canvas") {
+    if (node.type === "view/canvas") {
       return `${markerPrefix}[CANVAS: ${altProp ?? node.id}]`;
     }
-    if (node.type === "audioOutput") {
+    if (node.type === "view/audio-output") {
       return `${markerPrefix}[AUDIO: ${node.state?.channelRef ?? altProp ?? node.id}]`;
+    }
+    if (node.type === "term/screen") {
+      const lines = Array.isArray(node.state?.["lines"]) ? (node.state?.["lines"] as string[]) : [];
+      return `${markerPrefix}[TERM SCREEN: ${truncateText(lines[0] ?? node.id, 40)}]`;
     }
     const textVal = formatStateValue(node);
     const display = textVal || labelProp || node.id;
@@ -352,6 +455,16 @@ function describePrimitiveLabel(box: LayoutBox): string {
     return `${markerPrefix}[ ${label} ]`;
   }
 
+  if (node.kind === "data" && node.type === "term/command") {
+    const cmd = typeof node.properties?.["command"] === "string" ? node.properties["command"] : node.id;
+    const status = typeof node.state?.status === "string" ? ` [${node.state.status}]` : "";
+    return `${markerPrefix}$ ${cmd}${status}`;
+  }
+
+  if (node.kind === "channel") {
+    return `${markerPrefix}[CHANNEL ${node.direction}: ${node.mediaType}]`;
+  }
+
   const headerTitle = titleProp ?? labelProp ?? node.id;
   const typeSuffix = node.type ? ` (${node.type})` : ` (${node.kind})`;
   return `${markerPrefix}${headerTitle}${typeSuffix}`;
@@ -363,6 +476,10 @@ function renderSvgBox(box: LayoutBox, out: string[]): void {
   const disabled = node.properties?.["disabled"] === true;
   const focused = node.state?.focused === true;
   const invalid = node.state?.valid === false;
+  const appearance = readAppearance(node);
+  const fontFamily = appearance?.monospace ? "monospace" : "sans-serif";
+  // Anti-spoofing invariant: structural visibility floor >= 11px
+  const fontSize = 11;
 
   let stroke = "#64748b";
   let fill = "#ffffff";
@@ -377,13 +494,16 @@ function renderSvgBox(box: LayoutBox, out: string[]): void {
     stroke = "#94a3b8";
     fill = "#f1f5f9";
     strokeDash = ' stroke-dasharray="4 2"';
+  } else if (node.kind === "data" || node.kind === "database" || node.kind === "object") {
+    stroke = "#475569";
+    fill = "#f8fafc";
   } else if (node.kind === "editable") {
     stroke = invalid ? "#dc2626" : focused ? "#2563eb" : "#475569";
     strokeWidth = focused || invalid ? 2 : 1;
     fill = disabled ? "#e2e8f0" : "#ffffff";
   } else if (node.kind === "control") {
-    stroke = disabled ? "#94a3b8" : "#1d4ed8";
-    fill = disabled ? "#e2e8f0" : "#eff6ff";
+    stroke = disabled ? "#94a3b8" : appearance?.variant === "danger" ? "#dc2626" : "#1d4ed8";
+    fill = disabled ? "#e2e8f0" : appearance?.variant === "danger" ? "#fef2f2" : "#eff6ff";
   } else if (node.kind === "view") {
     stroke = "#cbd5e1";
     fill = "#ffffff";
@@ -401,15 +521,15 @@ function renderSvgBox(box: LayoutBox, out: string[]): void {
       `<rect x="${x}" y="${y}" width="${width}" height="${headerH}" fill="#e2e8f0" stroke="${stroke}" stroke-width="1"/>`,
     );
     out.push(
-      `<text x="${x + 6}" y="${y + 16}" font-family="monospace" font-size="11" fill="#0f172a">${escapeXml(labelText)}</text>`,
+      `<text x="${x + 6}" y="${y + 16}" font-family="${fontFamily}" font-size="${fontSize}" fill="#0f172a">${escapeXml(labelText)}</text>`,
     );
   } else {
     const isMediaPlaceholder =
       node.kind === "view" &&
-      (node.type === "image" ||
-        node.type === "icon" ||
-        node.type === "videoSurface" ||
-        node.type === "canvas");
+      (node.type === "view/image" ||
+        node.type === "view/icon" ||
+        node.type === "view/video-surface" ||
+        node.type === "view/canvas");
     if (isMediaPlaceholder) {
       out.push(
         `<line x1="${x}" y1="${y}" x2="${x + width}" y2="${y + height}" stroke="#cbd5e1" stroke-width="1"/>`,
@@ -418,7 +538,7 @@ function renderSvgBox(box: LayoutBox, out: string[]): void {
     }
     const textFill = disabled ? "#64748b" : "#0f172a";
     out.push(
-      `<text x="${x + 8}" y="${y + Math.min(height - 6, 20)}" font-family="monospace" font-size="11" fill="${textFill}">${escapeXml(labelText)}</text>`,
+      `<text x="${x + 8}" y="${y + Math.min(height - 6, 20)}" font-family="${fontFamily}" font-size="${fontSize}" fill="${textFill}">${escapeXml(labelText)}</text>`,
     );
   }
 
@@ -442,19 +562,201 @@ function renderAsciiBox(box: LayoutBox, indent: number, out: string[]): void {
   }
 }
 
+export function validateRenderSettings(settings: RenderSettings | undefined): void {
+  if (!settings) {
+    return;
+  }
+  if (settings.quality !== undefined) {
+    if (
+      typeof settings.quality !== "number" ||
+      !Number.isInteger(settings.quality) ||
+      settings.quality < 1 ||
+      settings.quality > 100
+    ) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "RenderSettings.quality must be an integer between 1 and 100",
+      );
+    }
+  }
+  if (settings.crop !== undefined) {
+    const c = settings.crop;
+    if (
+      typeof c !== "object" ||
+      c === null ||
+      typeof c.x !== "number" ||
+      !Number.isFinite(c.x) ||
+      c.x < 0 ||
+      typeof c.y !== "number" ||
+      !Number.isFinite(c.y) ||
+      c.y < 0 ||
+      typeof c.width !== "number" ||
+      !Number.isFinite(c.width) ||
+      c.width <= 0 ||
+      typeof c.height !== "number" ||
+      !Number.isFinite(c.height) ||
+      c.height <= 0
+    ) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "RenderSettings.crop requires finite x >= 0, y >= 0, width > 0, height > 0",
+      );
+    }
+    if (c.coordSpace === "normalized" && (c.x + c.width > 1 || c.y + c.height > 1)) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "Normalized RenderSettings.crop must stay within [0, 1]",
+      );
+    }
+  }
+  if (settings.resize !== undefined) {
+    const r = settings.resize;
+    if (typeof r !== "object" || r === null) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "RenderSettings.resize must be an object");
+    }
+    if (r.width !== undefined && (typeof r.width !== "number" || !Number.isInteger(r.width) || r.width <= 0)) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "RenderSettings.resize.width must be a positive integer");
+    }
+    if (r.height !== undefined && (typeof r.height !== "number" || !Number.isInteger(r.height) || r.height <= 0)) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "RenderSettings.resize.height must be a positive integer");
+    }
+    if (r.scale !== undefined && (typeof r.scale !== "number" || !Number.isFinite(r.scale) || r.scale <= 0)) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "RenderSettings.resize.scale must be > 0");
+    }
+  }
+}
+
+export function isRenderableNode(node: AepNode, universalViews = false): boolean {
+  if (universalViews) {
+    return true;
+  }
+  if (NON_VISUAL_KINDS.has(node.kind)) {
+    return false;
+  }
+  if (node.kind === "object" && node.type && !RENDERABLE_OBJECT_TYPES.has(node.type)) {
+    return false;
+  }
+  return true;
+}
+
+function resolveCropPixels(
+  crop: CropRegion,
+  totalW: number,
+  totalH: number,
+): { x: number; y: number; width: number; height: number } {
+  if (crop.coordSpace === "normalized") {
+    return {
+      x: Math.round(crop.x * totalW),
+      y: Math.round(crop.y * totalH),
+      width: Math.max(1, Math.round(crop.width * totalW)),
+      height: Math.max(1, Math.round(crop.height * totalH)),
+    };
+  }
+  return {
+    x: crop.x,
+    y: crop.y,
+    width: crop.width,
+    height: crop.height,
+  };
+}
+
+function computeLayoutWithTransforms(
+  node: AepNode,
+  rootPath: Path,
+  settings?: RenderSettings,
+  universalViews = false,
+): {
+  layout: LayoutBox;
+  finalW: number;
+  finalH: number;
+  pathMap: Record<string, Path>;
+} {
+  validateRenderSettings(settings);
+  const annotatePaths = settings?.annotatePaths === true;
+  const pathMap: Record<string, Path> = {};
+  const counter = { next: 1 };
+
+  const initialWidth = 640;
+  const layout = layoutTree(
+    node,
+    rootPath,
+    0,
+    8,
+    8,
+    initialWidth - 16,
+    settings?.maxDepth,
+    annotatePaths,
+    pathMap,
+    counter,
+    true,
+    universalViews,
+  );
+
+  const bounds = getBoxBounds(layout);
+  let finalW = Math.max(100, bounds.maxX + 8);
+  let finalH = Math.max(60, bounds.maxY + 8);
+
+  if (settings?.crop) {
+    const px = resolveCropPixels(settings.crop, finalW, finalH);
+    shiftBoxes(layout, px.x, px.y);
+    finalW = Math.max(20, px.width);
+    finalH = Math.max(20, px.height);
+  }
+
+  if (settings?.resize) {
+    const r = settings.resize;
+    let sx = 1;
+    let sy = 1;
+    if (r.scale !== undefined) {
+      sx = r.scale;
+      sy = r.scale;
+    } else if (r.width !== undefined && r.height !== undefined) {
+      const rx = r.width / finalW;
+      const ry = r.height / finalH;
+      if (r.fit === "cover") {
+        const s = Math.max(rx, ry);
+        sx = s;
+        sy = s;
+      } else if (r.fit === "stretch") {
+        sx = rx;
+        sy = ry;
+      } else {
+        const s = Math.min(rx, ry);
+        sx = s;
+        sy = s;
+      }
+    } else if (r.width !== undefined) {
+      sx = r.width / finalW;
+      sy = sx;
+    } else if (r.height !== undefined) {
+      sy = r.height / finalH;
+      sx = sy;
+    }
+    if (sx !== 1 || sy !== 1) {
+      scaleBoxes(layout, sx, sy);
+      finalW = Math.max(20, Math.round(finalW * sx));
+      finalH = Math.max(20, Math.round(finalH * sy));
+    }
+  }
+
+  return { layout, finalW, finalH, pathMap };
+}
+
 export function synthesizeRenderMinimal(
   node: AepNode,
   rootPath: Path,
-  options?: DataRenderOptions,
+  settings?: RenderSettings,
+  options?: { universalViews?: boolean },
 ): DataRenderResult {
-  if (NON_VISUAL_KINDS.has(node.kind)) {
+  const universalViews = options?.universalViews === true;
+  if (!isRenderableNode(node, universalViews)) {
     throw new AepError(
       AEP_ERROR_CODES.INVALID_PARAMS,
       `data.render cannot target non-visual node kind "${node.kind}" at "${rootPath}"`,
     );
   }
 
-  const format = options?.format ?? "image/svg+xml";
+  const format = settings?.format ?? "image/svg+xml";
   if (format !== "image/svg+xml" && format !== "text/x-aep-layout") {
     throw new AepError(
       AEP_ERROR_CODES.UNSUPPORTED_CAPABILITY,
@@ -462,41 +764,13 @@ export function synthesizeRenderMinimal(
     );
   }
 
-  const annotatePaths = options?.annotatePaths === true;
-  const pathMap: Record<string, Path> = {};
-  const counter = { next: 1 };
-
-  const rootWidth = options?.maxWidth && options.maxWidth > 0 ? Math.min(640, options.maxWidth) : 640;
-  const layout = layoutTree(
+  const annotatePaths = settings?.annotatePaths === true;
+  const { layout, finalW, finalH, pathMap } = computeLayoutWithTransforms(
     node,
     rootPath,
-    0,
-    8,
-    8,
-    rootWidth - 16,
-    options?.maxDepth,
-    annotatePaths,
-    pathMap,
-    counter,
-    true,
+    settings,
+    universalViews,
   );
-
-  const bounds = getBoxBounds(layout);
-  const totalW = Math.max(100, bounds.maxX + 8);
-  const totalH = Math.max(60, bounds.maxY + 8);
-
-  let finalW = totalW;
-  let finalH = totalH;
-  if (options?.maxWidth || options?.maxHeight) {
-    const sx = options.maxWidth && totalW > options.maxWidth ? options.maxWidth / totalW : 1;
-    const sy = options.maxHeight && totalH > options.maxHeight ? options.maxHeight / totalH : 1;
-    const scale = Math.min(sx, sy);
-    if (scale < 1) {
-      scaleBoxes(layout, scale, scale);
-      finalW = Math.max(40, Math.round(totalW * scale));
-      finalH = Math.max(40, Math.round(totalH * scale));
-    }
-  }
 
   let data: string;
   if (format === "text/x-aep-layout") {
@@ -515,9 +789,62 @@ export function synthesizeRenderMinimal(
 
   return {
     path: rootPath,
-    mode: "renderMinimal",
+    fidelity: "minimal",
     mediaType: format,
+    dimensions: { width: finalW, height: finalH },
     data,
     ...(annotatePaths ? { pathMap } : {}),
+  };
+}
+
+export function hitTestLayout(
+  node: AepNode,
+  rootPath: Path,
+  x: number,
+  y: number,
+  coordSpace: "pixel" | "normalized" | string = "pixel",
+  options?: { universalViews?: boolean },
+): RenderHitTestResult | null {
+  const { layout, finalW, finalH } = computeLayoutWithTransforms(
+    node,
+    rootPath,
+    undefined,
+    options?.universalViews ?? true,
+  );
+  const px = coordSpace === "normalized" ? x * finalW : x;
+  const py = coordSpace === "normalized" ? y * finalH : y;
+
+  let deepestMatch: LayoutBox | null = null;
+  const visit = (box: LayoutBox): void => {
+    if (
+      px >= box.x &&
+      px <= box.x + box.width &&
+      py >= box.y &&
+      py <= box.y + box.height
+    ) {
+      deepestMatch = box;
+      for (const child of box.children) {
+        visit(child);
+      }
+    }
+  };
+  visit(layout);
+
+  if (!deepestMatch) {
+    return null;
+  }
+  const hit = deepestMatch as LayoutBox;
+  const bounds: Region = {
+    x: hit.x,
+    y: hit.y,
+    width: hit.width,
+    height: hit.height,
+    coordSpace: "pixel",
+  };
+  return {
+    path: hit.path,
+    ...(hit.node.uid !== undefined ? { uid: hit.node.uid } : {}),
+    kind: hit.node.kind,
+    bounds,
   };
 }

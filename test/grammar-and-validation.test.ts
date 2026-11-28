@@ -81,17 +81,18 @@ describe("Path and Lexical Validation", () => {
 });
 
 describe("Formal Grammar Invariants", () => {
-  it("accepts valid nested nodes across all 9 NodeKinds including Component-owned Channels, Documents, and Tables", () => {
+  it("accepts valid nested nodes across NodeKinds including Component-owned Channels, Documents, Data Tables, Database, and Object", () => {
     const body: BodyChild[] = [
       {
         id: "workstation",
         kind: "ou",
-        type: "desktop.host",
+        type: "desktop/host",
+        locality: "physical",
         children: [
           {
             id: "sys-audio",
             kind: "channel",
-            type: "desktop.audio",
+            type: "desktop/audio",
             mediaType: "audio/opus",
             direction: "sense",
             deliveryMode: "stream",
@@ -100,7 +101,7 @@ describe("Formal Grammar Invariants", () => {
           {
             id: "ide",
             kind: "interface",
-            type: "window",
+            type: "ui/window",
             properties: {
               title: "IDE",
               bounds: { x: 0, y: 0, width: 1280, height: 800, coordSpace: "pixel" },
@@ -110,18 +111,18 @@ describe("Formal Grammar Invariants", () => {
               {
                 id: "layout",
                 kind: "structure",
-                type: "grid",
+                type: "layout/grid",
                 properties: { columns: 2 },
                 children: [
                   {
                     id: "term",
                     kind: "interface",
-                    type: "desktop.terminal",
+                    type: "desktop/terminal",
                     children: [
                       {
                         id: "scrollback",
                         kind: "view",
-                        type: "desktop.textLog",
+                        type: "desktop/text-log",
                         properties: { mediaType: "text/plain", temporalMode: "dynamic" },
                         state: { value: "ready" },
                       },
@@ -130,7 +131,7 @@ describe("Formal Grammar Invariants", () => {
                   {
                     id: "player",
                     kind: "component",
-                    type: "media.videoPlayer",
+                    type: "media/video-player",
                     state: { playbackState: "paused", positionMs: 0 },
                     children: [
                       {
@@ -143,13 +144,13 @@ describe("Formal Grammar Invariants", () => {
                       {
                         id: "viewport",
                         kind: "view",
-                        type: "videoSurface",
+                        type: "view/video-surface",
                         state: { channelRef: "/workstation/ide/layout/player/video-out" },
                       },
                       {
                         id: "play-btn",
                         kind: "control",
-                        type: "button",
+                        type: "control/button",
                         properties: { label: "Play" },
                         state: { pressed: false, focused: false },
                         methods: [{ name: "invoke", sideEffects: "write" }],
@@ -157,7 +158,7 @@ describe("Formal Grammar Invariants", () => {
                       {
                         id: "embedded-hud",
                         kind: "interface",
-                        type: "dialog",
+                        type: "ui/dialog",
                         properties: { modal: false },
                       },
                     ],
@@ -169,30 +170,30 @@ describe("Formal Grammar Invariants", () => {
                     children: [
                       {
                         id: "metrics",
-                        kind: "structure",
-                        type: "table",
+                        kind: "data",
+                        type: "data/table",
                         children: [
                           {
                             id: "col-1",
-                            kind: "structure",
-                            type: "column",
+                            kind: "data",
+                            type: "data/column",
                             properties: { label: "Metric" },
                           },
                           {
                             id: "row-1",
-                            kind: "structure",
-                            type: "row",
+                            kind: "data",
+                            type: "data/row",
                             state: { selected: false },
                             children: [
                               {
                                 id: "cell-1",
-                                kind: "structure",
-                                type: "cell",
+                                kind: "data",
+                                type: "data/cell",
                                 children: [
                                   {
                                     id: "cell-text",
                                     kind: "view",
-                                    type: "text",
+                                    type: "view/text",
                                     state: { value: "Nominal" },
                                   },
                                 ],
@@ -204,17 +205,48 @@ describe("Formal Grammar Invariants", () => {
                       {
                         id: "mic-in",
                         kind: "editable",
-                        type: "voiceInput",
+                        type: "input/voice",
                         properties: { mediaType: "audio/opus" },
                         state: { channelRef: "/workstation/sys-audio" },
                       },
                       {
                         id: "doc-slot",
                         kind: "interface",
-                        type: "page",
+                        type: "ui/page",
                       },
                     ],
                   },
+                ],
+              },
+            ],
+          },
+          {
+            id: "files",
+            kind: "object",
+            type: "storage/directory",
+            children: [
+              {
+                id: "readme",
+                kind: "object",
+                type: "object/document",
+                properties: { mediaType: "text/markdown" },
+              },
+            ],
+          },
+          {
+            id: "analytics",
+            kind: "database",
+            type: "db/relational",
+            children: [
+              {
+                id: "events-tbl",
+                kind: "data",
+                type: "data/table",
+                state: {
+                  view: { isPartial: true, materializedCount: 1, totalCount: 100 },
+                },
+                children: [
+                  { id: "col-ts", kind: "data", type: "data/column" },
                 ],
               },
             ],
@@ -330,13 +362,13 @@ describe("Formal Grammar Invariants", () => {
           direction: "sense",
           deliveryMode: "stream",
         },
-        { id: "slot", kind: "interface", type: "page" },
+        { id: "slot", kind: "interface", type: "ui/page" },
       ],
     };
     assert.doesNotThrow(() => validateNode(validComponent, "interface"));
   });
 
-  it("enforces Channel leaf invariant, sibling uniqueness, acyclicity, View exclusivity, Control statelessness, Properties/State validation, and Invariant 9", () => {
+  it("enforces Channel leaf invariant, sibling uniqueness, MIME TypeTag, Locality, ViewState, Control statelessness, and Invariant 10", () => {
     const lazyChannel: ChannelNode = {
       id: "cam",
       kind: "channel",
@@ -372,37 +404,56 @@ describe("Formal Grammar Invariants", () => {
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
     );
 
-    const multiBoundView: ViewElementNode = {
-      id: "img",
-      kind: "view",
-      properties: { mediaType: "image/png", temporalMode: "static" },
-      state: {
-        value: "inline",
-        binaryRef: { refId: "b-1", mediaType: "image/png" },
-      },
-    };
+    // Invalid MIME TypeTag (missing slash) rejected
     assert.throws(
-      () => validateNode(multiBoundView, "interface"),
+      () => validateNode({ id: "bad-type", kind: "view", type: "text" }, "interface"),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
     );
 
-    const viewValueAndChannel: ViewElementNode = {
-      id: "vid",
-      kind: "view",
-      state: {
-        value: "frame",
-        channelRef: "/cam",
-      },
-    };
+    // Invalid Locality rejected
     assert.throws(
-      () => validateNode(viewValueAndChannel, "interface"),
+      () =>
+        validateNode(
+          { id: "bad-loc", kind: "ou", locality: "virtual" as unknown as "logical" },
+          "body",
+        ),
+      (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
+    );
+
+    // Bounds forbidden on database
+    assert.throws(
+      () =>
+        validateNode(
+          {
+            id: "db",
+            kind: "database",
+            type: "db/relational",
+            properties: { bounds: { x: 0, y: 0, width: 100, height: 100 } },
+          },
+          "body",
+        ),
+      (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
+    );
+
+    // ViewState Invariant 11: totalCount must be >= materializedCount
+    assert.throws(
+      () =>
+        validateNode(
+          {
+            id: "tbl",
+            kind: "data",
+            type: "data/table",
+            state: { view: { isPartial: true, materializedCount: 20, totalCount: 5 } },
+          },
+          "database",
+        ),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
     );
 
     const statefulControl: ControlElementNode = {
       id: "btn",
       kind: "control",
-      type: "button",
+      type: "control/button",
       state: { value: "should-fail" },
     };
     assert.throws(
@@ -413,7 +464,7 @@ describe("Formal Grammar Invariants", () => {
     const transientControl: ControlElementNode = {
       id: "btn",
       kind: "control",
-      type: "button",
+      type: "control/button",
       state: { focused: true, pressed: false },
     };
     assert.doesNotThrow(() => validateNode(transientControl, "interface"));
@@ -457,39 +508,39 @@ describe("Formal Grammar Invariants", () => {
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
     );
 
-    // Invariant 9: table children must be structure column|row; row children must be structure cell
-    const badTableChild: StructureElementNode = {
+    // Invariant 10: data/table children must be data column|row; data/row children must be data cell
+    const badTableChild = {
       id: "tbl",
-      kind: "structure",
-      type: "table",
-      children: [{ id: "bad-cell", kind: "structure", type: "cell" }],
+      kind: "data" as const,
+      type: "data/table",
+      children: [{ id: "bad-cell", kind: "data" as const, type: "data/cell" }],
     };
     assert.throws(
       () => validateNode(badTableChild, "interface"),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
     );
 
-    const badTableViewChild: StructureElementNode = {
+    const badTableViewChild = {
       id: "tbl",
-      kind: "structure",
-      type: "table",
-      children: [{ id: "txt", kind: "view", type: "text" }],
+      kind: "data" as const,
+      type: "data/table",
+      children: [{ id: "txt", kind: "view" as const, type: "view/text" }],
     };
     assert.throws(
       () => validateNode(badTableViewChild, "interface"),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
     );
 
-    const badRowChild: StructureElementNode = {
+    const badRowChild = {
       id: "tbl",
-      kind: "structure",
-      type: "table",
+      kind: "data" as const,
+      type: "data/table",
       children: [
         {
           id: "r1",
-          kind: "structure",
-          type: "row",
-          children: [{ id: "txt", kind: "view", type: "text" }],
+          kind: "data" as const,
+          type: "data/row",
+          children: [{ id: "txt", kind: "view" as const, type: "view/text" }],
         },
       ],
     };
@@ -594,7 +645,7 @@ describe("Formal Grammar Invariants", () => {
     );
     assert.doesNotThrow(() => validateMountContainment("structure", { id: "iframe", kind: "interface" }));
     assert.doesNotThrow(() => validateMountContainment("structure", { id: "player", kind: "component" }));
-    assert.doesNotThrow(() => validateMountContainment("document", { id: "guide-form", kind: "structure", type: "form" }));
+    assert.doesNotThrow(() => validateMountContainment("document", { id: "guide-form", kind: "data", type: "data/form" }));
     assert.doesNotThrow(() =>
       validateMountContainment("component", {
         id: "ch",
@@ -607,9 +658,9 @@ describe("Formal Grammar Invariants", () => {
     assert.throws(
       () =>
         validateMountContainment(
-          "structure",
-          { id: "bad", kind: "view", type: "text" },
-          "table",
+          "data",
+          { id: "bad", kind: "view", type: "view/text" },
+          "data/table",
         ),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.INVALID_MESSAGE,
     );

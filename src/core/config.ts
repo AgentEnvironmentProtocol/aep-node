@@ -4,12 +4,16 @@ import { join, resolve } from "node:path";
 import { AEP_ERROR_CODES, AepError } from "./errors.js";
 import { isValidPath, isValidSegment } from "./path.js";
 import type {
+  AccessRule,
   AllowedFactor,
   AuthMode,
   CapabilitiesObject,
   Path,
-  RenderMode,
+  ProtocolMap,
+  RenderFidelity,
+  ScriptEngine,
   SessionRole,
+  TreeType,
 } from "./types.js";
 
 export interface AepListenerConfig {
@@ -44,6 +48,13 @@ export interface AepServerSecurityConfig {
   };
 }
 
+export interface AepDynamicMountsConfig {
+  enabled?: boolean;
+  allowPushMounts?: boolean;
+  allowedAnchors?: Path[];
+  maxMounts?: number;
+}
+
 export interface AepServerConfig {
   info: {
     name: string;
@@ -51,7 +62,9 @@ export interface AepServerConfig {
     description?: string;
   };
   profile?: string;
+  protocols?: ProtocolMap;
   capabilities?: Partial<CapabilitiesObject>;
+  dynamicMounts?: AepDynamicMountsConfig;
   listeners: AepListenerConfig[];
   security?: AepServerSecurityConfig;
 }
@@ -115,6 +128,48 @@ export interface AepMountConfig {
   stripMetaPrefixes?: string[];
 }
 
+export interface AepExportsConfig {
+  enabled?: boolean;
+  treeType?: TreeType;
+  allowedUpstreamPrincipals?: string[];
+  nodes?: Array<Record<string, unknown>>;
+}
+
+export interface AepAuthorizationHookConfig {
+  mode: "none" | "local-static" | "external" | "aep-access";
+  failClosed?: boolean;
+  cacheTtlMs?: number;
+  endpoint?: {
+    transport: "aep" | "https" | "grpc";
+    uri: string;
+    timeoutMs?: number;
+    tls?: AepConnectionConfig["tls"];
+    auth?: AepConnectionConfig["auth"];
+  };
+  staticRules?: Array<Partial<AccessRule> & Record<string, unknown>>;
+}
+
+export interface AepApprovalHookConfig {
+  enabled: boolean;
+  target: "downstream-client" | "local-ui" | "external-webhook" | "external-aep";
+  uri?: string;
+  timeoutMs?: number;
+  requireSignedReceipt?: boolean;
+}
+
+export interface AepScriptingConfig {
+  enabled?: boolean;
+  allowServerExecution?: boolean;
+  allowClientExecution?: boolean;
+  engines?: ScriptEngine[];
+  limits?: {
+    maxMemoryBytes?: number;
+    maxFuel?: number;
+    timeoutMs?: number;
+    maxConcurrent?: number;
+  };
+}
+
 export interface AepClientConfig {
   info?: {
     name: string;
@@ -123,15 +178,16 @@ export interface AepClientConfig {
   defaultRole?: SessionRole;
   allowDowngradeToObserver?: boolean;
   rendering?: {
-    preferredMode?: RenderMode;
+    preferredFidelity?: RenderFidelity;
     minimalSynthesizer?: "client" | "server" | "auto";
     format?: "image/svg+xml" | "image/png" | "text/x-aep-layout";
+    quality?: number;
     annotatePaths?: boolean;
   };
 }
 
 export interface AepConfig {
-  schemaVersion: "1.0";
+  schemaVersion: "0.2";
   metadata?: {
     name?: string;
     environment?: string;
@@ -140,6 +196,10 @@ export interface AepConfig {
   server?: AepServerConfig;
   connections?: Record<string, AepConnectionConfig>;
   mounts?: AepMountConfig[];
+  exports?: AepExportsConfig;
+  authorizationHook?: AepAuthorizationHookConfig;
+  approvalHook?: AepApprovalHookConfig;
+  scripting?: AepScriptingConfig;
   client?: AepClientConfig;
 }
 
@@ -149,6 +209,10 @@ const VALID_TOP_KEYS = new Set([
   "server",
   "connections",
   "mounts",
+  "exports",
+  "authorizationHook",
+  "approvalHook",
+  "scripting",
   "client",
 ]);
 const VALID_AUTH_MODES = new Set<string>([
@@ -181,7 +245,15 @@ const VALID_AUTH_PROP_STRATEGIES = new Set([
   "token-exchange",
   "passthrough",
 ]);
-const VALID_RENDER_MODES = new Set(["renderMinimal", "renderExpress", "renderFull"]);
+const VALID_RENDER_FIDELITIES = new Set(["minimal", "express", "full"]);
+const VALID_AUTHZ_MODES = new Set(["none", "local-static", "external", "aep-access"]);
+const VALID_APPROVAL_TARGETS = new Set([
+  "downstream-client",
+  "local-ui",
+  "external-webhook",
+  "external-aep",
+]);
+const VALID_SCRIPT_ENGINES = new Set(["wasm", "js"]);
 const SECRET_FIELD_KEYS = new Set([
   "token",
   "apiKey",
@@ -256,7 +328,9 @@ function interpolateNode(
         key === "tls" ||
         key === "headers" ||
         key === "env" ||
-        key === "authPropagation";
+        key === "authPropagation" ||
+        key === "authorizationHook" ||
+        key === "approvalHook";
       out[key] = interpolateNode(val, enterScope, options, `${context}.${key}`);
     }
     return out;
@@ -317,10 +391,10 @@ export function validateAepConfig(raw: unknown): AepConfig {
       );
     }
   }
-  if (raw["schemaVersion"] !== "1.0") {
+  if (raw["schemaVersion"] !== "0.2") {
     throw new AepError(
       AEP_ERROR_CODES.INVALID_PARAMS,
-      `Unsupported or missing AEP config schemaVersion "${String(raw["schemaVersion"])}"; expected "1.0"`,
+      `Unsupported or missing AEP config schemaVersion "${String(raw["schemaVersion"])}"; expected "0.2"`,
     );
   }
 
@@ -356,6 +430,23 @@ export function validateAepConfig(raw: unknown): AepConfig {
           AEP_ERROR_CODES.INVALID_PARAMS,
           `Invalid transport in config.server.listeners[${i}]`,
         );
+      }
+    }
+    if (server["dynamicMounts"] !== undefined) {
+      const dm = server["dynamicMounts"];
+      if (!isPlainObject(dm)) {
+        throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "config.server.dynamicMounts must be an object");
+      }
+      if (dm["allowedAnchors"] !== undefined) {
+        if (
+          !Array.isArray(dm["allowedAnchors"]) ||
+          dm["allowedAnchors"].some((a) => typeof a !== "string" || !isValidPath(a))
+        ) {
+          throw new AepError(
+            AEP_ERROR_CODES.INVALID_PATH,
+            "config.server.dynamicMounts.allowedAnchors contains an invalid Path",
+          );
+        }
       }
     }
     if (server["security"] !== undefined) {
@@ -475,6 +566,72 @@ export function validateAepConfig(raw: unknown): AepConfig {
     }
   }
 
+  if (raw["exports"] !== undefined) {
+    const exp = raw["exports"];
+    if (!isPlainObject(exp)) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "config.exports must be an object");
+    }
+    if (exp["nodes"] !== undefined && !Array.isArray(exp["nodes"])) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "config.exports.nodes must be an array");
+    }
+  }
+
+  if (raw["authorizationHook"] !== undefined) {
+    const hook = raw["authorizationHook"];
+    if (
+      !isPlainObject(hook) ||
+      typeof hook["mode"] !== "string" ||
+      !VALID_AUTHZ_MODES.has(hook["mode"])
+    ) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "config.authorizationHook requires a valid mode",
+      );
+    }
+    if (hook["mode"] === "external") {
+      const ep = hook["endpoint"];
+      if (!isPlainObject(ep) || typeof ep["transport"] !== "string" || typeof ep["uri"] !== "string") {
+        throw new AepError(
+          AEP_ERROR_CODES.INVALID_PARAMS,
+          "config.authorizationHook.endpoint with transport and uri is required when mode='external'",
+        );
+      }
+    }
+  }
+
+  if (raw["approvalHook"] !== undefined) {
+    const hook = raw["approvalHook"];
+    if (
+      !isPlainObject(hook) ||
+      typeof hook["enabled"] !== "boolean" ||
+      typeof hook["target"] !== "string" ||
+      !VALID_APPROVAL_TARGETS.has(hook["target"])
+    ) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "config.approvalHook requires boolean enabled and valid target",
+      );
+    }
+  }
+
+  if (raw["scripting"] !== undefined) {
+    const scr = raw["scripting"];
+    if (!isPlainObject(scr)) {
+      throw new AepError(AEP_ERROR_CODES.INVALID_PARAMS, "config.scripting must be an object");
+    }
+    if (scr["engines"] !== undefined) {
+      if (
+        !Array.isArray(scr["engines"]) ||
+        scr["engines"].some((e) => typeof e !== "string" || !VALID_SCRIPT_ENGINES.has(e))
+      ) {
+        throw new AepError(
+          AEP_ERROR_CODES.INVALID_PARAMS,
+          "config.scripting.engines must contain 'wasm' or 'js'",
+        );
+      }
+    }
+  }
+
   if (raw["client"] !== undefined) {
     const client = raw["client"];
     if (!isPlainObject(client)) {
@@ -489,14 +646,23 @@ export function validateAepConfig(raw: unknown): AepConfig {
         );
       }
       if (
-        rendering["preferredMode"] !== undefined &&
-        (typeof rendering["preferredMode"] !== "string" ||
-          !VALID_RENDER_MODES.has(rendering["preferredMode"]))
+        rendering["preferredFidelity"] !== undefined &&
+        (typeof rendering["preferredFidelity"] !== "string" ||
+          !VALID_RENDER_FIDELITIES.has(rendering["preferredFidelity"]))
       ) {
         throw new AepError(
           AEP_ERROR_CODES.INVALID_PARAMS,
-          `Invalid client rendering preferredMode "${String(rendering["preferredMode"])}"`,
+          `Invalid client rendering preferredFidelity "${String(rendering["preferredFidelity"])}"`,
         );
+      }
+      if (rendering["quality"] !== undefined) {
+        const q = rendering["quality"];
+        if (typeof q !== "number" || !Number.isInteger(q) || q < 1 || q > 100) {
+          throw new AepError(
+            AEP_ERROR_CODES.INVALID_PARAMS,
+            "config.client.rendering.quality must be an integer between 1 and 100",
+          );
+        }
       }
     }
   }
