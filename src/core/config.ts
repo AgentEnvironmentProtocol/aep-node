@@ -18,7 +18,7 @@ import type {
 
 export interface AepListenerConfig {
   id?: string;
-  transport: "quic" | "wss" | "ws" | "unix" | "named-pipe" | "stdio";
+  transport: "quic" | "webrtc" | "wss" | "ws" | "unix" | "named-pipe" | "stdio";
   address?: string;
   path?: string;
   alpn?: string[];
@@ -70,7 +70,7 @@ export interface AepServerConfig {
 }
 
 export interface AepConnectionConfig {
-  transport: "quic" | "wss" | "ws" | "unix" | "named-pipe" | "stdio" | "memory";
+  transport: "quic" | "webrtc" | "wss" | "ws" | "unix" | "named-pipe" | "stdio" | "memory";
   uri?: string;
   uris?: string[];
   loadBalancing?: {
@@ -119,7 +119,7 @@ export interface AepMountConfig {
   required?: boolean;
   timeoutMs?: number;
   authPropagation?: {
-    strategy: "none" | "static" | "token-exchange" | "passthrough";
+    strategy: "none" | "static" | "token-exchange" | "attenuate" | "passthrough";
     audience?: string;
     scopes?: string[];
     tokenEndpoint?: string;
@@ -137,7 +137,7 @@ export interface AepExportsConfig {
 
 export interface AepAuthorizationHookConfig {
   mode: "none" | "local-static" | "external" | "aep-access";
-  failClosed?: boolean;
+  failClosed?: true;
   cacheTtlMs?: number;
   endpoint?: {
     transport: "aep" | "https" | "grpc";
@@ -180,7 +180,7 @@ export interface AepClientConfig {
   rendering?: {
     preferredFidelity?: RenderFidelity;
     minimalSynthesizer?: "client" | "server" | "auto";
-    format?: "image/svg+xml" | "image/png" | "text/x-aep-layout";
+    format?: "image/svg+xml" | "image/png" | "image/jpeg" | "image/webp" | "text/x-aep-layout";
     quality?: number;
     annotatePaths?: boolean;
   };
@@ -223,9 +223,10 @@ const VALID_AUTH_MODES = new Set<string>([
   "api-key",
   "challenge-response",
 ]);
-const VALID_LISTENER_TRANSPORTS = new Set(["quic", "wss", "ws", "unix", "named-pipe", "stdio"]);
+const VALID_LISTENER_TRANSPORTS = new Set(["quic", "webrtc", "wss", "ws", "unix", "named-pipe", "stdio"]);
 const VALID_CONN_TRANSPORTS = new Set([
   "quic",
+  "webrtc",
   "wss",
   "ws",
   "unix",
@@ -243,6 +244,7 @@ const VALID_AUTH_PROP_STRATEGIES = new Set([
   "none",
   "static",
   "token-exchange",
+  "attenuate",
   "passthrough",
 ]);
 const VALID_RENDER_FIDELITIES = new Set(["minimal", "express", "full"]);
@@ -586,6 +588,12 @@ export function validateAepConfig(raw: unknown): AepConfig {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_PARAMS,
         "config.authorizationHook requires a valid mode",
+      );
+    }
+    if (hook["failClosed"] !== undefined && hook["failClosed"] !== true) {
+      throw new AepError(
+        AEP_ERROR_CODES.INVALID_PARAMS,
+        "config.authorizationHook.failClosed must be true",
       );
     }
     if (hook["mode"] === "external") {

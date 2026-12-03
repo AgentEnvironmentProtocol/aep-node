@@ -102,7 +102,7 @@ export interface ServerMountOptions {
   isolateUids?: boolean;
   stripMetaPrefixes?: string[];
   authPropagation?: {
-    strategy: "none" | "static" | "token-exchange" | "passthrough";
+    strategy: "none" | "static" | "token-exchange" | "attenuate" | "passthrough";
     audience?: string;
     scopes?: string[];
     tokenEndpoint?: string;
@@ -1592,19 +1592,16 @@ export class ServerMountManager {
         mount.client.getNode(downstreamPath, { maxDepth: 0 }),
       );
       if (nodeRes.node.kind === "channel") {
-        if (nodeRes.node.direction === "act") {
+        if (nodeRes.node.direction === "act" || nodeRes.node.direction === "duplex") {
           throw new AepError(
             AEP_ERROR_CODES.READ_ONLY_SESSION,
-            `Observer session cannot open mounted "act" channel "${params.path}"`,
+            `Observer session cannot open mounted "${nodeRes.node.direction}" channel "${params.path}"`,
           );
         }
-        if (
-          nodeRes.node.direction === "duplex" &&
-          session.capabilities.sessions?.allowObserverStreams === false
-        ) {
+        if (session.capabilities.sessions?.allowObserverStreams === false) {
           throw new AepError(
             AEP_ERROR_CODES.READ_ONLY_SESSION,
-            `Observer session cannot subscribe to mounted "duplex" channel "${params.path}"`,
+            `Observer session cannot subscribe to mounted channel "${params.path}"`,
           );
         }
       }
@@ -1629,8 +1626,8 @@ export class ServerMountManager {
     if (
       session.role === "observer" &&
       (downstreamSub.direction === "act" ||
-        (downstreamSub.direction === "duplex" &&
-          session.capabilities.sessions?.allowObserverStreams === false))
+        downstreamSub.direction === "duplex" ||
+        session.capabilities.sessions?.allowObserverStreams === false)
     ) {
       await downstreamSub.close().catch(() => {});
       throw new AepError(

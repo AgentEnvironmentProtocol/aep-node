@@ -302,7 +302,7 @@ export const AEP_INTERACTIVE_PROFILE: SuiteProfileDefinition = {
 
 export const AEP_BROWSER_PROFILE: SuiteProfileDefinition = {
   profile: "aep-browser",
-  protocols: makeProtocolMap(["aep-core", "aep-render", "aep-ui", "aep-terminal", "aep-storage", "aep-db"]),
+  protocols: makeProtocolMap(["aep-core", "aep-stream", "aep-render", "aep-ui", "aep-terminal", "aep-storage", "aep-db"]),
   capabilities: {
     profile: "aep-browser",
     nodeKinds: [...ALL_NODE_KINDS],

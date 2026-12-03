@@ -918,7 +918,7 @@ export interface CapabilitiesObject {
     mode: string;
     supportedModes?: string[];
     elevation?: boolean;
-    authorizationHook?: "none" | "local-static" | "external";
+    authorizationHook?: "none" | "local-static" | "external" | "aep-access";
     approvalHook?: boolean;
     reserved?: boolean;
   };

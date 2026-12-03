@@ -337,8 +337,10 @@ function validatePropertiesMap(properties: unknown, kind: NodeKind, context: str
       !isPlainObject(bounds) ||
       typeof bounds["x"] !== "number" ||
       !Number.isFinite(bounds["x"]) ||
+      bounds["x"] < 0 ||
       typeof bounds["y"] !== "number" ||
       !Number.isFinite(bounds["y"]) ||
+      bounds["y"] < 0 ||
       typeof bounds["width"] !== "number" ||
       !Number.isFinite(bounds["width"]) ||
       bounds["width"] < 0 ||
@@ -348,7 +350,7 @@ function validatePropertiesMap(properties: unknown, kind: NodeKind, context: str
     ) {
       throw new AepError(
         AEP_ERROR_CODES.INVALID_MESSAGE,
-        `${context}.properties.bounds requires finite x, y, width >= 0, height >= 0`,
+        `${context}.properties.bounds requires finite x >= 0, y >= 0, width >= 0, height >= 0`,
       );
     }
   }

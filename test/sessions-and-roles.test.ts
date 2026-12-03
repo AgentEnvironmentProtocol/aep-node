@@ -119,17 +119,15 @@ describe("Sessions, Roles, and Concurrency Policies", () => {
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.READ_ONLY_SESSION,
     );
 
-    // Observer cannot open "act" channel, nor send on "duplex", but CAN read "sense"/"duplex" and sample/seek
+    // Observer cannot open "act" channel, nor open "duplex", but CAN read "sense" and sample/seek
     await assert.rejects(
       () => obs.openChannel({ path: "/robot/arm-cmd" }),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.READ_ONLY_SESSION,
     );
-    const obsDuplex = await obs.openChannel({ path: "/robot/gripper-loop" });
     await assert.rejects(
-      () => obsDuplex.send(new Uint8Array([5])),
+      () => obs.openChannel({ path: "/robot/gripper-loop" }),
       (err: unknown) => err instanceof AepError && err.code === AEP_ERROR_CODES.READ_ONLY_SESSION,
     );
-    await obsDuplex.close();
 
     const sampleRes = await obs.sampleChannel({ path: "/robot/blackbox", offset: 45000, unit: "ms" });
     assert.equal(sampleRes.offset, 45000);
