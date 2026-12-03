@@ -706,19 +706,16 @@ export class DataPlaneManager {
     }
 
     if (session.role === "observer") {
-      if (channel.direction === "act") {
+      if (channel.direction === "act" || channel.direction === "duplex") {
         throw new AepError(
           AEP_ERROR_CODES.READ_ONLY_SESSION,
-          `Observer session cannot open "act" channel "${path}"`,
+          `Observer session cannot open "${channel.direction}" channel "${path}"`,
         );
       }
-      if (
-        channel.direction === "duplex" &&
-        session.capabilities.sessions?.allowObserverStreams === false
-      ) {
+      if (session.capabilities.sessions?.allowObserverStreams === false) {
         throw new AepError(
           AEP_ERROR_CODES.READ_ONLY_SESSION,
-          `Observer session cannot subscribe to "duplex" channel "${path}"`,
+          `Observer session cannot subscribe to channel "${path}"`,
         );
       }
     }

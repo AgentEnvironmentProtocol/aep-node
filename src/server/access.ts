@@ -40,7 +40,7 @@ export type RemoteAccessResolver = (
 
 export interface AccessControlOptions {
   mode?: "none" | "local-static" | "external" | "aep-access";
-  failClosed?: boolean;
+  failClosed?: true;
   cacheTtlMs?: number;
   rules?: AccessRule[];
   remoteResolver?: RemoteAccessResolver;
@@ -210,7 +210,7 @@ function checkDelegationCaveats(
 
 export class AccessControlManager {
   readonly mode: "none" | "local-static" | "external" | "aep-access";
-  readonly failClosed: boolean;
+  readonly failClosed: true;
   private readonly cacheTtlMs: number;
   private readonly remoteResolver?: RemoteAccessResolver;
   private readonly onInvalidated?: (ev: AccessInvalidatedParams) => Promise<void> | void;
@@ -222,7 +222,7 @@ export class AccessControlManager {
 
   constructor(options: AccessControlOptions = {}) {
     this.mode = options.mode ?? "none";
-    this.failClosed = options.failClosed ?? true;
+    this.failClosed = true;
     this.cacheTtlMs = options.cacheTtlMs ?? 0;
     this.rules = options.rules ? structuredClone(options.rules) : [];
     this.remoteResolver = options.remoteResolver;
